@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.gradle/
+android/app/build/
+android/build/
+local.properties
+pin.txt
