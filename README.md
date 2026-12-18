@@ -28,4 +28,4 @@ python app.py
 `install_autostart.bat` يشغّله تلقائيًا مع ويندوز.
 
 ## البناء
-عند دفع وسم جديد (`git tag v1.0.1 && git push --tags`) يبني GitHub Actions الملفين وينشئ إصدارًا.
+عند كل دفع إلى `main` يبني GitHub Actions الملفين وينشر الإصدار. لإصدار جديد غيّر `tag_name` في `.github/workflows/build.yml`.
