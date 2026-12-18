@@ -18,7 +18,12 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.text.InputType;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
@@ -34,6 +39,8 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 public class MainActivity extends Activity {
@@ -265,13 +272,116 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String[] COLOR_L = {"ألوان", "أبيض وأسود"};
+    private static final String[] COLOR_V = {"color", "gray"};
+    private static final String[] DUPLEX_L = {"وجه واحد", "وجهان — الحافة الطويلة", "وجهان — الحافة القصيرة"};
+    private static final String[] DUPLEX_V = {"0", "1", "2"};
+    private static final String[] PAPER_L = {"الافتراضي", "A4", "A3", "A5", "Letter", "Legal"};
+    private static final String[] PAPER_V = {"0", "9", "8", "11", "1", "5"};
+    private static final String[] SCALE_L = {"ملاءمة الصفحة", "ملء الصفحة (قص)", "الحجم الفعلي"};
+    private static final String[] SCALE_V = {"fit", "fill", "actual"};
+    private static final String[] ORIENT_L = {"تلقائي", "عمودي", "أفقي"};
+    private static final String[] ORIENT_V = {"auto", "portrait", "landscape"};
+    private static final String[] NUP_L = {"1", "2", "4", "6", "9"};
+    private static final String[] QUALITY_L = {"عادية", "مسودة (توفير حبر)", "عالية"};
+    private static final String[] QUALITY_V = {"normal", "draft", "high"};
+    private static final String[] PARITY_L = {"كل الصفحات", "الفردية فقط", "الزوجية فقط"};
+    private static final String[] PARITY_V = {"all", "odd", "even"};
+
+    private TextView label(String t) {
+        TextView v = new TextView(this);
+        v.setText(t);
+        v.setPadding(0, (int) (10 * getResources().getDisplayMetrics().density), 0, 0);
+        return v;
+    }
+
+    private Spinner spinner(LinearLayout box, String title, String[] labels, String[] values, String key) {
+        box.addView(label(title));
+        Spinner sp = new Spinner(this);
+        sp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+        String saved = prefs.getString(key, values[0]);
+        for (int i = 0; i < values.length; i++) if (values[i].equals(saved)) sp.setSelection(i);
+        box.addView(sp);
+        return sp;
+    }
+
+    /** نافذة خيارات الطباعة عند المشاركة، وتتذكر آخر اختيار. */
     private void flushShares() {
         if (pendingShares.isEmpty()) return;
         final ArrayList<Uri> list = new ArrayList<>(pendingShares);
         pendingShares.clear();
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        sv.addView(box);
+
+        box.addView(label("عدد النسخ"));
+        final EditText copies = new EditText(this);
+        copies.setInputType(InputType.TYPE_CLASS_NUMBER);
+        copies.setText(prefs.getString("o_copies", "1"));
+        box.addView(copies);
+
+        box.addView(label("الصفحات (اختياري، مثال 1-3,5)"));
+        final EditText pages = new EditText(this);
+        pages.setSingleLine(true);
+        box.addView(pages);
+
+        final Spinner parity = spinner(box, "أي الصفحات", PARITY_L, PARITY_V, "o_parity");
+        final Spinner color = spinner(box, "اللون", COLOR_L, COLOR_V, "o_color");
+        final Spinner duplex = spinner(box, "الطباعة على الوجهين", DUPLEX_L, DUPLEX_V, "o_duplex");
+        final Spinner paper = spinner(box, "حجم الورق", PAPER_L, PAPER_V, "o_paper");
+        final Spinner orient = spinner(box, "الاتجاه", ORIENT_L, ORIENT_V, "o_orient");
+        final Spinner scale = spinner(box, "مقياس الطباعة", SCALE_L, SCALE_V, "o_scale");
+        final Spinner nup = spinner(box, "صفحات في الورقة", NUP_L, NUP_L, "o_nup");
+        final Spinner quality = spinner(box, "الجودة", QUALITY_L, QUALITY_V, "o_quality");
+
+        box.addView(label("الهوامش (مم)"));
+        final EditText margin = new EditText(this);
+        margin.setInputType(InputType.TYPE_CLASS_NUMBER);
+        margin.setText(prefs.getString("o_margin", "0"));
+        box.addView(margin);
+
+        new AlertDialog.Builder(this)
+                .setTitle("خيارات الطباعة (" + list.size() + " ملف)")
+                .setView(sv)
+                .setCancelable(false)
+                .setPositiveButton("طباعة", (d, w) -> {
+                    HashMap<String, String> o = new HashMap<>();
+                    String c = copies.getText().toString().trim();
+                    o.put("copies", c.isEmpty() ? "1" : c);
+                    o.put("pages", pages.getText().toString().trim());
+                    o.put("parity", PARITY_V[parity.getSelectedItemPosition()]);
+                    o.put("color", COLOR_V[color.getSelectedItemPosition()]);
+                    o.put("duplex", DUPLEX_V[duplex.getSelectedItemPosition()]);
+                    o.put("paper", PAPER_V[paper.getSelectedItemPosition()]);
+                    o.put("orient", ORIENT_V[orient.getSelectedItemPosition()]);
+                    o.put("scale", SCALE_V[scale.getSelectedItemPosition()]);
+                    o.put("nup", NUP_L[nup.getSelectedItemPosition()]);
+                    o.put("quality", QUALITY_V[quality.getSelectedItemPosition()]);
+                    String m = margin.getText().toString().trim();
+                    o.put("margin", m.isEmpty() ? "0" : m);
+                    prefs.edit()
+                            .putString("o_copies", o.get("copies")).putString("o_parity", o.get("parity"))
+                            .putString("o_color", o.get("color")).putString("o_duplex", o.get("duplex"))
+                            .putString("o_paper", o.get("paper")).putString("o_orient", o.get("orient"))
+                            .putString("o_scale", o.get("scale")).putString("o_nup", o.get("nup"))
+                            .putString("o_quality", o.get("quality")).putString("o_margin", o.get("margin"))
+                            .apply();
+                    startUploads(list, o);
+                })
+                .setNegativeButton("إلغاء", (d, w) -> {
+                    if (launchedByShare) finish();
+                })
+                .show();
+    }
+
+    private void startUploads(final ArrayList<Uri> list, final Map<String, String> opts) {
         new Thread(() -> {
             for (Uri u : list) {
-                final String msg = upload(u);
+                final String msg = upload(u, opts);
                 runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
             }
             if (launchedByShare) {
@@ -310,7 +420,7 @@ public class MainActivity extends Activity {
     }
 
     /** يرسل الملف إلى الكمبيوتر ويرجع رسالة النتيجة. */
-    private String upload(Uri uri) {
+    private String upload(Uri uri, Map<String, String> opts) {
         try {
             String boundary = "----pc" + UUID.randomUUID();
             HttpURLConnection c = (HttpURLConnection) new URL(server() + "/print").openConnection();
@@ -322,8 +432,7 @@ public class MainActivity extends Activity {
             c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
 
             DataOutputStream out = new DataOutputStream(c.getOutputStream());
-            field(out, boundary, "copies", "1");
-            field(out, boundary, "fit", "on");
+            for (Map.Entry<String, String> e : opts.entrySet()) field(out, boundary, e.getKey(), e.getValue());
             field(out, boundary, "pin", prefs.getString("pin", ""));
             String pr = prefs.getString("printer", "");
             if (!pr.isEmpty()) field(out, boundary, "printer", pr);
