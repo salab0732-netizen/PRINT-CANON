@@ -30,14 +30,19 @@ if getattr(sys, "frozen", False):  # عند التشغيل كملف exe
     HERE = os.path.dirname(sys.executable)
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(os.environ.get("APPDATA", HERE), "WiFiPrint")  # الإعدادات و pin.txt
 TMP_DIR = os.path.join(tempfile.gettempdir(), "wifi_print")
 os.makedirs(TMP_DIR, exist_ok=True)
 
 def read_pin():
-    try:
-        return open(os.path.join(HERE, "pin.txt"), encoding="utf-8").read().strip()
-    except OSError:
-        return ""
+    for folder in (HERE, DATA_DIR):
+        try:
+            pin = open(os.path.join(folder, "pin.txt"), encoding="utf-8").read().strip()
+            if pin:
+                return pin
+        except OSError:
+            continue
+    return ""
 
 
 app = Flask(__name__)
@@ -381,16 +386,140 @@ def local_ips():
     return sorted(i for i in ips if not i.startswith("127."))
 
 
-if __name__ == "__main__":
+# ---------------------------------------------------------------- التشغيل في الخلفية (أيقونة بجانب الساعة)
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "WiFiPrint"
+_mutex = None
+
+
+def run_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pythonw}" "{os.path.abspath(__file__)}"'
+
+
+def autostart_value():
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def set_autostart(on):
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, run_command())
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except OSError:
+                pass
+
+
+def open_qr_page():
+    import webbrowser
+
+    webbrowser.open(f"http://127.0.0.1:{PORT}/qr")
+
+
+def make_tray_icon():
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, 62, 62), radius=14, fill=(31, 111, 235, 255))
+    d.rectangle((20, 12, 44, 26), fill="white")          # الورقة العلوية
+    d.rounded_rectangle((12, 24, 52, 42), radius=4, fill="white")  # جسم الطابعة
+    d.rectangle((20, 36, 44, 52), fill=(235, 240, 250, 255), outline=(31, 111, 235, 255))  # الورقة الخارجة
+    d.ellipse((44, 28, 48, 32), fill=(31, 111, 235, 255))
+    return img
+
+
+def run_server():
+    app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)
+
+
+def tray_main():
+    global _mutex
+    import threading
+
+    import win32api
+    import win32event
+    import winerror
+
+    # نسخة واحدة فقط: لو كان يعمل بالفعل نفتح صفحة الربط ونخرج
+    _mutex = win32event.CreateMutex(None, False, "WiFiPrint_Print_Canon")
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        open_qr_page()
+        return
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    flag = os.path.join(DATA_DIR, "first_run.flag")
+    first = not os.path.exists(flag)
+    if first:  # أول تشغيل: فعّل التشغيل مع ويندوز وافتح صفحة الربط
+        set_autostart(True)
+        open(flag, "w").write("1")
+        threading.Timer(2.0, open_qr_page).start()
+    elif autostart_value() is not None and autostart_value() != run_command():
+        set_autostart(True)  # الملف انتقل لمكان آخر: صحّح المسار
+
+    threading.Thread(target=run_server, daemon=True).start()
+
+    try:
+        import pystray
+
+        def toggle_auto(icon, item):
+            set_autostart(autostart_value() is None)
+
+        def open_settings(icon, item):
+            os.startfile(DATA_DIR)
+
+        def quit_app(icon, item):
+            icon.stop()
+
+        menu = pystray.Menu(
+            pystray.MenuItem("ربط هاتف (رمز QR)", lambda i, it: open_qr_page(), default=True),
+            pystray.MenuItem("التشغيل مع ويندوز", toggle_auto, checked=lambda item: autostart_value() is not None),
+            pystray.MenuItem("مجلد الإعدادات (PIN)", open_settings),
+            pystray.MenuItem("خروج", quit_app),
+        )
+        icon = pystray.Icon("WiFiPrint", make_tray_icon(), "Print Canon — يعمل في الخلفية", menu)
+
+        def setup(ic):
+            ic.visible = True
+            if first:
+                try:
+                    ic.notify("البرنامج يعمل في الخلفية. اضغط الأيقونة لربط الهاتف.", "Print Canon")
+                except Exception:  # noqa: BLE001
+                    pass
+
+        icon.run(setup)
+    except Exception:  # noqa: BLE001
+        threading.Event().wait()  # بدون أيقونة: يبقى الخادم يعمل
+    os._exit(0)
+
+
+def console_main():
     print("=" * 50)
     print("Open one of these addresses in the phone browser:")
     for ip in local_ips():
         print(f"   http://{ip}:{PORT}")
-    print("(Windows hotspot is usually 192.168.137.1)")
     print("=" * 50)
-    if INTERACTIVE:  # يفتح صفحة رمز QR للربط
+    if INTERACTIVE:
         import threading
-        import webbrowser
 
-        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}/qr")).start()
-    app.run(host="0.0.0.0", port=PORT, threaded=True)
+        threading.Timer(1.5, open_qr_page).start()
+    run_server()
+
+
+if __name__ == "__main__":
+    if IS_WINDOWS and "--console" not in sys.argv:
+        tray_main()
+    else:
+        console_main()

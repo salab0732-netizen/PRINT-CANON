@@ -16,10 +16,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install flask pywin32 pillow pymupdf segno pyinstaller
+      - run: pip install flask pywin32 pillow pymupdf segno pystray pyinstaller
       - name: Build WiFiPrint.exe
         working-directory: server
-        run: pyinstaller --onefile --name WiFiPrint --collect-all pymupdf --hidden-import win32timezone app.py
+        run: pyinstaller --onefile --noconsole --name WiFiPrint --collect-all pymupdf --hidden-import win32timezone --hidden-import pystray._win32 app.py
       - uses: actions/upload-artifact@v4
         with:
           name: exe
@@ -57,8 +57,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.1
-          name: Print Canon v1.1.1
+          tag_name: v1.2.0
+          name: Print Canon v1.2.0
           target_commitish: ${{ github.sha }}
           files: |
             out/WiFiPrint.exe
