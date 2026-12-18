@@ -10,6 +10,8 @@ import sys
 import tempfile
 import uuid
 
+from urllib.parse import urlencode
+
 from flask import Flask, jsonify, render_template_string, request
 
 PORT = 8765
@@ -17,6 +19,7 @@ MAX_MB = 50
 ALLOWED = {".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".doc", ".docx"}
 PREFERRED_PRINTER_HINT = "6030"  # يختار طابعة Canon LBP6030 تلقائيًا
 
+INTERACTIVE = sys.stdout is not None  # False عند التشغيل المخفي (pythonw)
 if sys.stdout is None:  # التشغيل المخفي (pythonw)
     sys.stdout = open(os.devnull, "w")
 if sys.stderr is None:
@@ -304,6 +307,60 @@ def do_print():
         threading.Timer(60, lambda: os.path.exists(path) and os.remove(path)).start()
 
 
+
+# ---------------------------------------------------------------- رمز QR
+QR_PAGE = """<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>ربط الهاتف</title>
+<style>
+ body{font-family:system-ui,Tahoma,sans-serif;background:#f2f4f7;margin:0;color:#1c2330;text-align:center}
+ header{background:#1f6feb;color:#fff;padding:18px;font-size:22px;font-weight:700}
+ .card{background:#fff;max-width:460px;margin:24px auto;padding:24px;border-radius:16px;box-shadow:0 1px 6px #0002}
+ .qr svg{width:300px;height:300px}
+ ol{text-align:right;line-height:2;padding-right:22px}
+ code{background:#eef2f8;padding:2px 8px;border-radius:6px;direction:ltr;display:inline-block}
+</style></head><body>
+<header>🖨️ ربط الهاتف بالكمبيوتر</header>
+<div class="card">
+ <div class="qr">{{ svg|safe }}</div>
+ <ol>
+  <li>افتح تطبيق <b>Print Canon</b> على الهاتف.</li>
+  <li>اضغط القائمة ⋮ ← «تغيير عنوان الكمبيوتر» ← «مسح QR».</li>
+  <li>وجّه الكاميرا إلى الرمز، وستُحفظ كل الإعدادات تلقائيًا.</li>
+ </ol>
+ <p>العناوين: {% for h in hosts %}<code>{{h}}:{{port}}</code> {% endfor %}</p>
+ {% if pin %}<p>رمز PIN مُضمَّن في الرمز.</p>{% endif %}
+</div></body></html>"""
+
+
+def lan_first(ips):
+    def rank(ip):
+        if ip.startswith("192.168.") or ip.startswith("10."):
+            return 0
+        if ip.startswith("172."):
+            return 1
+        return 2
+    return sorted(ips, key=rank)
+
+
+@app.get("/ping")
+def ping():
+    return "ok"
+
+
+@app.get("/qr")
+def qr_page():
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return "هذه الصفحة تُفتح من الكمبيوتر نفسه فقط", 403
+    import segno
+
+    hosts = lan_first(local_ips())
+    _, default = list_printers()
+    payload = "printcanon://connect?" + urlencode(
+        {"h": ",".join(hosts), "p": PORT, "pin": read_pin(), "pr": default}
+    )
+    svg = segno.make(payload, error="m").svg_inline(scale=8, border=3, dark="#000", light="#fff")
+    return render_template_string(QR_PAGE, svg=svg, hosts=hosts, port=PORT, pin=bool(read_pin()))
+
 # ---------------------------------------------------------------- التشغيل
 def local_ips():
     ips = set()
@@ -329,4 +386,9 @@ if __name__ == "__main__":
         print(f"   http://{ip}:{PORT}")
     print("(Windows hotspot is usually 192.168.137.1)")
     print("=" * 50)
+    if INTERACTIVE:  # يفتح صفحة رمز QR للربط
+        import threading
+        import webbrowser
+
+        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}/qr")).start()
     app.run(host="0.0.0.0", port=PORT, threaded=True)

@@ -22,6 +22,10 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
+import com.google.android.gms.codescanner.GmsBarcodeScannerOptions;
+import com.google.android.gms.codescanner.GmsBarcodeScanning;
+import com.google.mlkit.vision.barcode.common.Barcode;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -138,8 +142,77 @@ public class MainActivity extends Activity {
                     web.loadUrl(s);
                     flushShares();
                 })
+                .setNeutralButton("مسح QR", (d, w) -> scanQr())
                 .setNegativeButton("إلغاء", null)
                 .show();
+    }
+
+    // ------------------------------------------------------------ مسح رمز QR
+    private void scanQr() {
+        GmsBarcodeScannerOptions opts = new GmsBarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE).build();
+        GmsBarcodeScanning.getClient(this, opts).startScan()
+                .addOnSuccessListener(b -> applyQr(b.getRawValue()))
+                .addOnFailureListener(e -> {
+                    Toast.makeText(this, "تعذّر فتح الماسح، أدخل العنوان يدويًا", Toast.LENGTH_LONG).show();
+                    showServerDialog();
+                });
+    }
+
+    private void applyQr(String raw) {
+        if (raw == null || !raw.startsWith("printcanon://")) {
+            Toast.makeText(this, "رمز QR غير صالح", Toast.LENGTH_LONG).show();
+            if (server().isEmpty()) showServerDialog();
+            return;
+        }
+        Uri u = Uri.parse(raw);
+        final String hosts = u.getQueryParameter("h");
+        String port = u.getQueryParameter("p");
+        final String pin = u.getQueryParameter("pin");
+        final String pr = u.getQueryParameter("pr");
+        if (hosts == null || hosts.isEmpty()) {
+            Toast.makeText(this, "رمز QR غير صالح", Toast.LENGTH_LONG).show();
+            if (server().isEmpty()) showServerDialog();
+            return;
+        }
+        if (port == null || port.isEmpty()) port = "8765";
+        final String fPort = port;
+        Toast.makeText(this, "جارٍ البحث عن الكمبيوتر…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String chosen = null;
+            for (String h : hosts.split(",")) {
+                if (reachable("http://" + h + ":" + fPort)) {
+                    chosen = h;
+                    break;
+                }
+            }
+            final boolean ok = chosen != null;
+            final String host = ok ? chosen : hosts.split(",")[0];
+            runOnUiThread(() -> {
+                prefs.edit()
+                        .putString("server", "http://" + host + ":" + fPort)
+                        .putString("pin", pin == null ? "" : pin)
+                        .putString("printer", pr == null ? "" : pr)
+                        .apply();
+                Toast.makeText(this, ok ? "✅ تم الاتصال وحفظ الإعدادات"
+                        : "حُفظت الإعدادات لكن الكمبيوتر لا يردّ الآن", Toast.LENGTH_LONG).show();
+                web.loadUrl(server());
+                flushShares();
+            });
+        }).start();
+    }
+
+    private boolean reachable(String base) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(base + "/ping").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            boolean ok = c.getResponseCode() == 200;
+            c.disconnect();
+            return ok;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @Override
@@ -252,6 +325,8 @@ public class MainActivity extends Activity {
             field(out, boundary, "copies", "1");
             field(out, boundary, "fit", "on");
             field(out, boundary, "pin", prefs.getString("pin", ""));
+            String pr = prefs.getString("printer", "");
+            if (!pr.isEmpty()) field(out, boundary, "printer", pr);
             out.writeBytes("--" + boundary + "\r\n");
             String fname = displayName(uri).replace("\"", "_").replace("\r", "").replace("\n", "");
             out.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + fname + "\"\r\n").getBytes("UTF-8"));
