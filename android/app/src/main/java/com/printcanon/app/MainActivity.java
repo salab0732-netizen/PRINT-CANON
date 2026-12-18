@@ -31,6 +31,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
 import com.google.mlkit.vision.barcode.common.Barcode;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -93,6 +94,10 @@ public class MainActivity extends Activity {
         });
 
         collectShares(getIntent());
+        if (!launchedByShare && System.currentTimeMillis() - prefs.getLong("lastCheck", 0) > 12L * 3600 * 1000) {
+            prefs.edit().putLong("lastCheck", System.currentTimeMillis()).apply();
+            checkUpdate(false);
+        }
         if (server().isEmpty()) {
             showServerDialog();
         } else {
@@ -152,6 +157,62 @@ public class MainActivity extends Activity {
                 .setNeutralButton("مسح QR", (d, w) -> scanQr())
                 .setNegativeButton("إلغاء", null)
                 .show();
+    }
+
+    // ------------------------------------------------------------ تحديث التطبيق
+    private boolean isNewer(String a, String b) {
+        String[] x = a.replaceAll("[^0-9.]", "").split("\\.");
+        String[] y = b.replaceAll("[^0-9.]", "").split("\\.");
+        for (int i = 0; i < 3; i++) {
+            int p = i < x.length && !x[i].isEmpty() ? Integer.parseInt(x[i]) : 0;
+            int q = i < y.length && !y[i].isEmpty() ? Integer.parseInt(y[i]) : 0;
+            if (p != q) return p > q;
+        }
+        return false;
+    }
+
+    private void checkUpdate(final boolean manual) {
+        new Thread(() -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(
+                        "https://api.github.com/repos/salab0732-netizen/PRINT-CANON/releases/latest").openConnection();
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(8000);
+                c.setRequestProperty("User-Agent", "PrintCanon");
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                try (InputStream in = c.getInputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                }
+                JSONObject j = new JSONObject(bo.toString("UTF-8"));
+                String tag = j.optString("tag_name", "");
+                String url = null;
+                JSONArray assets = j.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.getJSONObject(i);
+                        if ("PrintCanon.apk".equals(a.optString("name"))) url = a.optString("browser_download_url");
+                    }
+                }
+                String cur = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                final String fUrl = url, fTag = tag;
+                if (url != null && isNewer(tag, cur)) {
+                    runOnUiThread(() -> new AlertDialog.Builder(this)
+                            .setTitle("يتوفر إصدار جديد " + fTag)
+                            .setMessage("سيُفتح التحميل في المتصفح، ثم اضغط على الملف المحمّل لتثبيته فوق القديم.")
+                            .setPositiveButton("تحديث", (d, w) -> startActivity(
+                                    new Intent(Intent.ACTION_VIEW, Uri.parse(fUrl))))
+                            .setNegativeButton("لاحقًا", null)
+                            .show());
+                } else if (manual) {
+                    final String fCur = cur;
+                    runOnUiThread(() -> Toast.makeText(this, "أنت على أحدث إصدار (" + fCur + ")", Toast.LENGTH_LONG).show());
+                }
+            } catch (Exception e) {
+                if (manual) runOnUiThread(() -> Toast.makeText(this, "تعذّر التحقق من التحديث", Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     // ------------------------------------------------------------ مسح رمز QR
@@ -226,6 +287,7 @@ public class MainActivity extends Activity {
     public boolean onCreateOptionsMenu(Menu menu) {
         menu.add(0, 1, 0, "تغيير عنوان الكمبيوتر");
         menu.add(0, 2, 0, "تحديث");
+        menu.add(0, 3, 0, "التحقق من تحديث التطبيق");
         return true;
     }
 
@@ -233,6 +295,7 @@ public class MainActivity extends Activity {
     public boolean onOptionsItemSelected(MenuItem item) {
         if (item.getItemId() == 1) showServerDialog();
         else if (item.getItemId() == 2 && !server().isEmpty()) web.loadUrl(server());
+        else if (item.getItemId() == 3) checkUpdate(true);
         return true;
     }
 

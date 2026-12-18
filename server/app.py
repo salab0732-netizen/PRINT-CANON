@@ -14,6 +14,8 @@ from urllib.parse import urlencode
 from flask import Flask, jsonify, render_template_string, request
 
 PORT = 8765
+APP_VERSION = "1.4.0"
+REPO = "salab0732-netizen/PRINT-CANON"
 MAX_MB = 50
 ALLOWED = {".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".doc", ".docx"}
 PREFERRED_PRINTER_HINT = "6030"  # يختار طابعة Canon LBP6030 تلقائيًا
@@ -442,6 +444,7 @@ PAGE = """<!doctype html>
   <button id="go" type="submit">طباعة</button>
   <div id="msg"></div>
  </form>
+ <p style="text-align:center;color:#99a;font-size:12px">Print Canon v{{ version }}</p>
 </main>
 <script>
 const f=document.getElementById('f'),file=document.getElementById('file'),pick=document.getElementById('pick'),
@@ -508,7 +511,7 @@ f.onsubmit=async e=>{
 @app.get("/")
 def index():
     printers, default = list_printers()
-    return render_template_string(PAGE, printers=printers, default=default, need_pin=bool(read_pin()))
+    return render_template_string(PAGE, printers=printers, default=default, need_pin=bool(read_pin()), version=APP_VERSION)
 
 
 @app.get("/caps")
@@ -650,6 +653,75 @@ def local_ips():
     return sorted(i for i in ips if not i.startswith("127."))
 
 
+# ---------------------------------------------------------------- التحديث التلقائي
+_update = {"tag": None, "url": None}
+
+
+def _ver(tag):
+    import re
+
+    return tuple(int(x) for x in re.findall(r"\d+", tag)[:3])
+
+
+def fetch_latest():
+    import json
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": "WiFiPrint"}
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        d = json.load(r)
+    url = next((a["browser_download_url"] for a in d.get("assets", []) if a["name"] == "WiFiPrint.exe"), None)
+    return d.get("tag_name", ""), url
+
+
+def check_update():
+    """يرجع رقم الإصدار الجديد إن وُجد، وإلا None."""
+    try:
+        tag, url = fetch_latest()
+    except Exception:  # noqa: BLE001
+        return None
+    if url and _ver(tag) > _ver(APP_VERSION):
+        _update.update(tag=tag, url=url)
+        return tag
+    _update.update(tag=None, url=None)
+    return None
+
+
+def apply_update():
+    """يحمّل الإصدار الجديد ويستبدل الملف الحالي ثم يعيد تشغيله (بعد إغلاق هذه النسخة)."""
+    import subprocess
+    import urllib.request
+
+    url = _update["url"]
+    if not url or not url.startswith(f"https://github.com/{REPO}/releases/download/"):
+        raise RuntimeError("رابط التحديث غير موثوق")
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("التحديث التلقائي للملف التنفيذي فقط")
+    exe = sys.executable
+    new = exe + ".new"
+    req = urllib.request.Request(url, headers={"User-Agent": "WiFiPrint"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(new, "wb") as out:
+        shutil.copyfileobj(r, out)
+    with open(new, "rb") as f:
+        head = f.read(2)
+    if head != b"MZ" or os.path.getsize(new) < 5_000_000:
+        os.remove(new)
+        raise RuntimeError("الملف المحمّل غير صالح")
+
+    bat = os.path.join(tempfile.gettempdir(), "wifiprint_update.bat")
+    with open(bat, "w", encoding="utf-8") as f:
+        f.write(
+            "@echo off\r\nchcp 65001 >nul\r\nset n=0\r\n:retry\r\nping 127.0.0.1 -n 2 >nul\r\n"
+            f'move /y "{new}" "{exe}" >nul 2>&1\r\n'
+            "if not errorlevel 1 goto done\r\nset /a n+=1\r\nif %n% lss 40 goto retry\r\nexit /b\r\n"
+            f':done\r\nstart "" "{exe}"\r\ndel "%~f0"\r\n'
+        )
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    subprocess.Popen(["cmd", "/c", bat], env=env, close_fds=True, creationflags=0x08000000 | 0x00000008)
+
+
 # ---------------------------------------------------------------- التشغيل في الخلفية (أيقونة بجانب الساعة)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WiFiPrint"
@@ -747,16 +819,54 @@ def tray_main():
         def quit_app(icon, item):
             icon.stop()
 
+        def notify(ic, text):
+            try:
+                ic.notify(text, "Print Canon")
+            except Exception:  # noqa: BLE001
+                pass
+
+        def manual_check(icon, item):
+            def work():
+                tag = check_update()
+                notify(icon, f"يتوفر إصدار جديد {tag}. اختر «تحديث» من القائمة." if tag
+                       else f"أنت على أحدث إصدار ({APP_VERSION}).")
+            threading.Thread(target=work, daemon=True).start()
+
+        def do_update(icon, item):
+            def work():
+                notify(icon, "جارٍ تحميل التحديث… سيُعاد تشغيل البرنامج تلقائيًا.")
+                try:
+                    apply_update()
+                except Exception as e:  # noqa: BLE001
+                    notify(icon, f"تعذّر التحديث: {e}")
+                    return
+                icon.stop()
+            threading.Thread(target=work, daemon=True).start()
+
         menu = pystray.Menu(
             pystray.MenuItem("ربط هاتف (رمز QR)", lambda i, it: open_qr_page(), default=True),
+            pystray.MenuItem(lambda item: f"⬆️ تحديث إلى {_update['tag']}", do_update,
+                             visible=lambda item: bool(_update["tag"])),
+            pystray.MenuItem("التحقق من التحديثات", manual_check),
             pystray.MenuItem("التشغيل مع ويندوز", toggle_auto, checked=lambda item: autostart_value() is not None),
             pystray.MenuItem("مجلد الإعدادات (PIN)", open_settings),
             pystray.MenuItem("خروج", quit_app),
         )
         icon = pystray.Icon("WiFiPrint", make_tray_icon(), "Print Canon — يعمل في الخلفية", menu)
 
+        def auto_check(ic):
+            import time
+
+            time.sleep(8)
+            while True:
+                tag = check_update()
+                if tag:
+                    notify(ic, f"يتوفر إصدار جديد {tag}. اضغط الأيقونة بزر الفأرة الأيمن ← تحديث.")
+                time.sleep(24 * 3600)
+
         def setup(ic):
             ic.visible = True
+            threading.Thread(target=auto_check, args=(ic,), daemon=True).start()
             if first:
                 try:
                     ic.notify("البرنامج يعمل في الخلفية. اضغط الأيقونة لربط الهاتف.", "Print Canon")
