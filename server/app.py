@@ -315,7 +315,7 @@ QR_PAGE = """<!doctype html>
  body{font-family:system-ui,Tahoma,sans-serif;background:#f2f4f7;margin:0;color:#1c2330;text-align:center}
  header{background:#1f6feb;color:#fff;padding:18px;font-size:22px;font-weight:700}
  .card{background:#fff;max-width:460px;margin:24px auto;padding:24px;border-radius:16px;box-shadow:0 1px 6px #0002}
- .qr svg{width:300px;height:300px}
+ .qr svg{width:380px;height:380px;max-width:100%}
  ol{text-align:right;line-height:2;padding-right:22px}
  code{background:#eef2f8;padding:2px 8px;border-radius:6px;direction:ltr;display:inline-block}
 </style></head><body>
@@ -325,7 +325,7 @@ QR_PAGE = """<!doctype html>
  <ol>
   <li>افتح تطبيق <b>Print Canon</b> على الهاتف.</li>
   <li>اضغط القائمة ⋮ ← «تغيير عنوان الكمبيوتر» ← «مسح QR».</li>
-  <li>وجّه الكاميرا إلى الرمز، وستُحفظ كل الإعدادات تلقائيًا.</li>
+  <li>وجّه الكاميرا إلى الرمز من مسافة 20–30 سم، وقلّل إضاءة الانعكاس على الشاشة.</li>
  </ol>
  <p>العناوين: {% for h in hosts %}<code>{{h}}:{{port}}</code> {% endfor %}</p>
  {% if pin %}<p>رمز PIN مُضمَّن في الرمز.</p>{% endif %}
@@ -353,12 +353,14 @@ def qr_page():
         return "هذه الصفحة تُفتح من الكمبيوتر نفسه فقط", 403
     import segno
 
-    hosts = lan_first(local_ips())
-    _, default = list_printers()
-    payload = "printcanon://connect?" + urlencode(
-        {"h": ",".join(hosts), "p": PORT, "pin": read_pin(), "pr": default}
-    )
-    svg = segno.make(payload, error="m").svg_inline(scale=8, border=3, dark="#000", light="#fff")
+    all_hosts = lan_first(local_ips())
+    lan = [h for h in all_hosts if h.startswith(("192.168.", "10.", "172."))]
+    hosts = (lan or all_hosts)[:2]  # عناوين قليلة = رمز أبسط وأسهل في المسح
+    params = {"h": ",".join(hosts), "p": PORT}
+    if read_pin():
+        params["pin"] = read_pin()
+    payload = "printcanon://c?" + urlencode(params, safe=",")
+    svg = segno.make(payload, error="l").svg_inline(scale=10, border=4, dark="#000", light="#fff")
     return render_template_string(QR_PAGE, svg=svg, hosts=hosts, port=PORT, pin=bool(read_pin()))
 
 # ---------------------------------------------------------------- التشغيل
