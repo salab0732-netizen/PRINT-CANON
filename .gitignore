@@ -8,3 +8,9 @@ android/app/build/
 android/build/
 local.properties
 pin.txt
+*.p12
+*.jks
+*.keystore
+ANDROID_KEYSTORE_*
+PrintCanon-key/
+.pytest_cache/

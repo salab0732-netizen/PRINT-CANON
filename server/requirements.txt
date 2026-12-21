@@ -1,0 +1,6 @@
+flask
+pywin32
+pillow
+pymupdf
+segno
+pystray

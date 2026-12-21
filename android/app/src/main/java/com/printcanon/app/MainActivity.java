@@ -15,15 +15,11 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.text.InputType;
-import android.widget.ArrayAdapter;
 import android.widget.EditText;
-import android.widget.ScrollView;
-import android.widget.Spinner;
-import android.widget.TextView;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
@@ -35,14 +31,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Map;
-import java.util.UUID;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
 
@@ -53,6 +47,21 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private final ArrayList<Uri> pendingShares = new ArrayList<>();
     private boolean launchedByShare = false;
+    private String pendingText; // نص أو رابط مشترك
+    private String pendingTitle;
+    /** ملفات «مشاركة» التي سُلّمت لصفحة الطباعة، وتقرؤها الصفحة من SHARED_PATH. */
+    private final ArrayList<Uri> pageShares = new ArrayList<>();
+    private static final String SHARED_PATH = "/__shared/";
+    private boolean pageFailed = false;
+
+    /** النص حسب لغة الهاتف: فرنسي، وإلا عربي. */
+    private static String t(String ar, String fr) {
+        return "fr".equals(Locale.getDefault().getLanguage()) ? fr : ar;
+    }
+
+    private static String[] pick(String[] ar, String[] fr) {
+        return "fr".equals(Locale.getDefault().getLanguage()) ? fr : ar;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,12 +77,29 @@ public class MainActivity extends Activity {
 
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView v, String url, Bitmap icon) {
+                pageFailed = false;
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                if (isServerPage(url)) deliverToPage(); // عند الفشل تبقى الملفات منتظرة حتى «إعادة المحاولة»
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                return openShared(req.getUrl());
+            }
+
+            @Override
             public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
                 if (req.isForMainFrame()) {
-                    String html = "<html dir='rtl'><body style='font-family:sans-serif;text-align:center;padding:40px'>"
-                            + "<h3>تعذّر الاتصال بالكمبيوتر</h3>"
-                            + "<p>تأكد أن البرنامج يعمل على الكمبيوتر وأن الهاتف على نفس الواي فاي (وأوقف VPN).</p>"
-                            + "<p><a href='" + server() + "'>إعادة المحاولة</a></p></body></html>";
+                    pageFailed = true;
+                    String html = "<html dir='" + t("rtl", "ltr") + "'><body style='font-family:sans-serif;text-align:center;padding:40px'>"
+                            + "<h3>" + t("تعذّر الاتصال بالكمبيوتر", "Impossible de joindre l'ordinateur") + "</h3>"
+                            + "<p>" + t("تأكد أن البرنامج يعمل على الكمبيوتر وأن الهاتف على نفس الواي فاي (وأوقف VPN).",
+                            "Vérifiez que le programme tourne sur le PC et que le téléphone est sur le même Wi-Fi (VPN désactivé).") + "</p>"
+                            + "<p><a href='" + server() + "'>" + t("إعادة المحاولة", "Réessayer") + "</a></p></body></html>";
                     v.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
                 }
             }
@@ -101,8 +127,64 @@ public class MainActivity extends Activity {
         if (server().isEmpty()) {
             showServerDialog();
         } else {
-            web.loadUrl(server());
-            flushShares();
+            web.loadUrl(server()); // الملفات المشتركة تُسلَّم في onPageFinished
+        }
+    }
+
+    // ------------------------------------------------------------ الربط بصفحة الطباعة
+    private boolean isServerPage(String url) {
+        return !pageFailed && !server().isEmpty() && url != null && (url.equals(server()) || url.startsWith(server() + "/"));
+    }
+
+    /** يعطي الصفحة رمز PIN والملفات. لا طباعة من هنا أبدًا: الصفحة تعرض المعاينة أولًا. */
+    private void deliverToPage() {
+        web.evaluateJavascript("typeof window.printCanonText==='function'", r -> {
+            if (!"true".equals(r)) {
+                if (pendingText != null || !pendingShares.isEmpty()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle(t("حدّث برنامج الكمبيوتر", "Mettez à jour le programme du PC"))
+                            .setMessage(t("المعاينة قبل الطباعة تحتاج WiFiPrint 1.5 أو أحدث على الكمبيوتر.",
+                                    "L'aperçu avant impression demande WiFiPrint 1.5 ou plus récent sur le PC."))
+                            .setPositiveButton("OK", null)
+                            .show();
+                }
+                return;
+            }
+            web.evaluateJavascript("printCanonPin(" + JSONObject.quote(prefs.getString("pin", "")) + ")", null);
+            if (pendingText != null) {
+                web.evaluateJavascript("printCanonText(" + JSONObject.quote(pendingText) + ","
+                        + JSONObject.quote(pendingTitle == null ? "" : pendingTitle) + ")", null);
+                pendingText = null;
+                return;
+            }
+            if (pendingShares.isEmpty()) return;
+            JSONArray items = new JSONArray();
+            synchronized (pageShares) {
+                pageShares.clear();
+                pageShares.addAll(pendingShares);
+                pendingShares.clear();
+                for (int i = 0; i < pageShares.size(); i++) {
+                    HashMap<String, String> o = new HashMap<>();
+                    o.put("name", displayName(pageShares.get(i)));
+                    o.put("url", SHARED_PATH + i);
+                    items.put(new JSONObject(o));
+                }
+            }
+            web.evaluateJavascript("printCanonShared(" + items + ")", null);
+        });
+    }
+
+    private WebResourceResponse openShared(Uri url) {
+        String path = url.getPath();
+        if (path == null || !path.startsWith(SHARED_PATH) || !url.toString().startsWith(server() + SHARED_PATH)) return null;
+        try {
+            Uri file;
+            synchronized (pageShares) {
+                file = pageShares.get(Integer.parseInt(path.substring(SHARED_PATH.length())));
+            }
+            return new WebResourceResponse("application/octet-stream", null, getContentResolver().openInputStream(file));
+        } catch (Exception e) {
+            return null; // يصل الطلب إلى الخادم فيردّ 404 وتعرض الصفحة خطأ
         }
     }
 
@@ -128,34 +210,33 @@ public class MainActivity extends Activity {
         box.setPadding(pad, pad, pad, 0);
 
         final EditText addr = new EditText(this);
-        addr.setHint("عنوان الكمبيوتر مثل 192.168.1.4:8765");
+        addr.setHint(t("عنوان الكمبيوتر مثل 192.168.1.4:8765", "Adresse du PC, ex. 192.168.1.4:8765"));
         addr.setSingleLine(true);
         addr.setText(server());
         box.addView(addr);
 
         final EditText pin = new EditText(this);
-        pin.setHint("رمز PIN (اختياري)");
+        pin.setHint(t("رمز PIN (اختياري)", "Code PIN"));
         pin.setSingleLine(true);
         pin.setText(prefs.getString("pin", ""));
         box.addView(pin);
 
         new AlertDialog.Builder(this)
-                .setTitle("إعداد الاتصال")
+                .setTitle(t("إعداد الاتصال", "Connexion"))
                 .setView(box)
                 .setCancelable(!server().isEmpty())
-                .setPositiveButton("حفظ", (d, w) -> {
+                .setPositiveButton(t("حفظ", "Enregistrer"), (d, w) -> {
                     String s = normalize(addr.getText().toString());
                     if (s.isEmpty()) {
-                        Toast.makeText(this, "أدخل العنوان", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, t("أدخل العنوان", "Saisissez l'adresse"), Toast.LENGTH_SHORT).show();
                         showServerDialog();
                         return;
                     }
                     prefs.edit().putString("server", s).putString("pin", pin.getText().toString().trim()).apply();
                     web.loadUrl(s);
-                    flushShares();
                 })
-                .setNeutralButton("مسح QR", (d, w) -> scanQr())
-                .setNegativeButton("إلغاء", null)
+                .setNeutralButton(t("مسح QR", "Scanner le QR"), (d, w) -> scanQr())
+                .setNegativeButton(t("إلغاء", "Annuler"), null)
                 .show();
     }
 
@@ -199,18 +280,18 @@ public class MainActivity extends Activity {
                 final String fUrl = url, fTag = tag;
                 if (url != null && isNewer(tag, cur)) {
                     runOnUiThread(() -> new AlertDialog.Builder(this)
-                            .setTitle("يتوفر إصدار جديد " + fTag)
-                            .setMessage("سيُفتح التحميل في المتصفح، ثم اضغط على الملف المحمّل لتثبيته فوق القديم.")
-                            .setPositiveButton("تحديث", (d, w) -> startActivity(
+                            .setTitle(t("يتوفر إصدار جديد ", "Nouvelle version ") + fTag)
+                            .setMessage(t("سيُفتح التحميل في المتصفح، ثم اضغط على الملف المحمّل لتثبيته فوق القديم.", "Le téléchargement s'ouvrira dans le navigateur ; touchez ensuite le fichier pour l'installer."))
+                            .setPositiveButton(t("تحديث", "Mettre à jour"), (d, w) -> startActivity(
                                     new Intent(Intent.ACTION_VIEW, Uri.parse(fUrl))))
-                            .setNegativeButton("لاحقًا", null)
+                            .setNegativeButton(t("لاحقًا", "Plus tard"), null)
                             .show());
                 } else if (manual) {
                     final String fCur = cur;
-                    runOnUiThread(() -> Toast.makeText(this, "أنت على أحدث إصدار (" + fCur + ")", Toast.LENGTH_LONG).show());
+                    runOnUiThread(() -> Toast.makeText(this, t("أنت على أحدث إصدار (", "Vous avez la dernière version (") + fCur + ")", Toast.LENGTH_LONG).show());
                 }
             } catch (Exception e) {
-                if (manual) runOnUiThread(() -> Toast.makeText(this, "تعذّر التحقق من التحديث", Toast.LENGTH_LONG).show());
+                if (manual) runOnUiThread(() -> Toast.makeText(this, t("تعذّر التحقق من التحديث", "Vérification impossible"), Toast.LENGTH_LONG).show());
             }
         }).start();
     }
@@ -222,14 +303,14 @@ public class MainActivity extends Activity {
         GmsBarcodeScanning.getClient(this, opts).startScan()
                 .addOnSuccessListener(b -> applyQr(b.getRawValue()))
                 .addOnFailureListener(e -> {
-                    Toast.makeText(this, "تعذّر فتح الماسح، أدخل العنوان يدويًا", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, t("تعذّر فتح الماسح، أدخل العنوان يدويًا", "Scanner indisponible, saisissez l'adresse"), Toast.LENGTH_LONG).show();
                     showServerDialog();
                 });
     }
 
     private void applyQr(String raw) {
         if (raw == null || !raw.startsWith("printcanon://")) {
-            Toast.makeText(this, "رمز QR غير صالح", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, t("رمز QR غير صالح", "QR non valide"), Toast.LENGTH_LONG).show();
             if (server().isEmpty()) showServerDialog();
             return;
         }
@@ -239,13 +320,13 @@ public class MainActivity extends Activity {
         final String pin = u.getQueryParameter("pin");
         final String pr = u.getQueryParameter("pr");
         if (hosts == null || hosts.isEmpty()) {
-            Toast.makeText(this, "رمز QR غير صالح", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, t("رمز QR غير صالح", "QR non valide"), Toast.LENGTH_LONG).show();
             if (server().isEmpty()) showServerDialog();
             return;
         }
         if (port == null || port.isEmpty()) port = "8765";
         final String fPort = port;
-        Toast.makeText(this, "جارٍ البحث عن الكمبيوتر…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, t("جارٍ البحث عن الكمبيوتر…", "Recherche de l'ordinateur…"), Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String chosen = null;
             for (String h : hosts.split(",")) {
@@ -262,10 +343,9 @@ public class MainActivity extends Activity {
                         .putString("pin", pin == null ? "" : pin)
                         .putString("printer", pr == null ? "" : pr)
                         .apply();
-                Toast.makeText(this, ok ? "✅ تم الاتصال وحفظ الإعدادات"
-                        : "حُفظت الإعدادات لكن الكمبيوتر لا يردّ الآن", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, ok ? t("✅ تم الاتصال وحفظ الإعدادات", "✅ Connecté, paramètres enregistrés")
+                        : t("حُفظت الإعدادات لكن الكمبيوتر لا يردّ الآن", "Paramètres enregistrés, mais le PC ne répond pas"), Toast.LENGTH_LONG).show();
                 web.loadUrl(server());
-                flushShares();
             });
         }).start();
     }
@@ -285,9 +365,9 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        menu.add(0, 1, 0, "تغيير عنوان الكمبيوتر");
-        menu.add(0, 2, 0, "تحديث");
-        menu.add(0, 3, 0, "التحقق من تحديث التطبيق");
+        menu.add(0, 1, 0, t("تغيير عنوان الكمبيوتر", "Changer l'adresse du PC"));
+        menu.add(0, 2, 0, t("تحديث", "Actualiser"));
+        menu.add(0, 3, 0, t("التحقق من تحديث التطبيق", "Vérifier les mises à jour"));
         return true;
     }
 
@@ -325,6 +405,13 @@ public class MainActivity extends Activity {
             if (u != null) {
                 pendingShares.add(u);
                 launchedByShare = true;
+            } else {
+                CharSequence text = i.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                if (text != null && !text.toString().trim().isEmpty()) {
+                    pendingText = text.toString();
+                    pendingTitle = i.getStringExtra(Intent.EXTRA_SUBJECT);
+                    launchedByShare = true;
+                }
             }
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(a)) {
             ArrayList<Uri> l = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
@@ -333,124 +420,6 @@ public class MainActivity extends Activity {
                 launchedByShare = true;
             }
         }
-    }
-
-    private static final String[] COLOR_L = {"ألوان", "أبيض وأسود"};
-    private static final String[] COLOR_V = {"color", "gray"};
-    private static final String[] DUPLEX_L = {"وجه واحد", "وجهان — الحافة الطويلة", "وجهان — الحافة القصيرة"};
-    private static final String[] DUPLEX_V = {"0", "1", "2"};
-    private static final String[] PAPER_L = {"الافتراضي", "A4", "A3", "A5", "Letter", "Legal"};
-    private static final String[] PAPER_V = {"0", "9", "8", "11", "1", "5"};
-    private static final String[] SCALE_L = {"ملاءمة الصفحة", "ملء الصفحة (قص)", "الحجم الفعلي"};
-    private static final String[] SCALE_V = {"fit", "fill", "actual"};
-    private static final String[] ORIENT_L = {"تلقائي", "عمودي", "أفقي"};
-    private static final String[] ORIENT_V = {"auto", "portrait", "landscape"};
-    private static final String[] NUP_L = {"1", "2", "4", "6", "9"};
-    private static final String[] QUALITY_L = {"عادية", "مسودة (توفير حبر)", "عالية"};
-    private static final String[] QUALITY_V = {"normal", "draft", "high"};
-    private static final String[] PARITY_L = {"كل الصفحات", "الفردية فقط", "الزوجية فقط"};
-    private static final String[] PARITY_V = {"all", "odd", "even"};
-
-    private TextView label(String t) {
-        TextView v = new TextView(this);
-        v.setText(t);
-        v.setPadding(0, (int) (10 * getResources().getDisplayMetrics().density), 0, 0);
-        return v;
-    }
-
-    private Spinner spinner(LinearLayout box, String title, String[] labels, String[] values, String key) {
-        box.addView(label(title));
-        Spinner sp = new Spinner(this);
-        sp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
-        String saved = prefs.getString(key, values[0]);
-        for (int i = 0; i < values.length; i++) if (values[i].equals(saved)) sp.setSelection(i);
-        box.addView(sp);
-        return sp;
-    }
-
-    /** نافذة خيارات الطباعة عند المشاركة، وتتذكر آخر اختيار. */
-    private void flushShares() {
-        if (pendingShares.isEmpty()) return;
-        final ArrayList<Uri> list = new ArrayList<>(pendingShares);
-        pendingShares.clear();
-
-        ScrollView sv = new ScrollView(this);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (20 * getResources().getDisplayMetrics().density);
-        box.setPadding(pad, pad / 2, pad, 0);
-        sv.addView(box);
-
-        box.addView(label("عدد النسخ"));
-        final EditText copies = new EditText(this);
-        copies.setInputType(InputType.TYPE_CLASS_NUMBER);
-        copies.setText(prefs.getString("o_copies", "1"));
-        box.addView(copies);
-
-        box.addView(label("الصفحات (اختياري، مثال 1-3,5)"));
-        final EditText pages = new EditText(this);
-        pages.setSingleLine(true);
-        box.addView(pages);
-
-        final Spinner parity = spinner(box, "أي الصفحات", PARITY_L, PARITY_V, "o_parity");
-        final Spinner color = spinner(box, "اللون", COLOR_L, COLOR_V, "o_color");
-        final Spinner duplex = spinner(box, "الطباعة على الوجهين", DUPLEX_L, DUPLEX_V, "o_duplex");
-        final Spinner paper = spinner(box, "حجم الورق", PAPER_L, PAPER_V, "o_paper");
-        final Spinner orient = spinner(box, "الاتجاه", ORIENT_L, ORIENT_V, "o_orient");
-        final Spinner scale = spinner(box, "مقياس الطباعة", SCALE_L, SCALE_V, "o_scale");
-        final Spinner nup = spinner(box, "صفحات في الورقة", NUP_L, NUP_L, "o_nup");
-        final Spinner quality = spinner(box, "الجودة", QUALITY_L, QUALITY_V, "o_quality");
-
-        box.addView(label("الهوامش (مم)"));
-        final EditText margin = new EditText(this);
-        margin.setInputType(InputType.TYPE_CLASS_NUMBER);
-        margin.setText(prefs.getString("o_margin", "0"));
-        box.addView(margin);
-
-        new AlertDialog.Builder(this)
-                .setTitle("خيارات الطباعة (" + list.size() + " ملف)")
-                .setView(sv)
-                .setCancelable(false)
-                .setPositiveButton("طباعة", (d, w) -> {
-                    HashMap<String, String> o = new HashMap<>();
-                    String c = copies.getText().toString().trim();
-                    o.put("copies", c.isEmpty() ? "1" : c);
-                    o.put("pages", pages.getText().toString().trim());
-                    o.put("parity", PARITY_V[parity.getSelectedItemPosition()]);
-                    o.put("color", COLOR_V[color.getSelectedItemPosition()]);
-                    o.put("duplex", DUPLEX_V[duplex.getSelectedItemPosition()]);
-                    o.put("paper", PAPER_V[paper.getSelectedItemPosition()]);
-                    o.put("orient", ORIENT_V[orient.getSelectedItemPosition()]);
-                    o.put("scale", SCALE_V[scale.getSelectedItemPosition()]);
-                    o.put("nup", NUP_L[nup.getSelectedItemPosition()]);
-                    o.put("quality", QUALITY_V[quality.getSelectedItemPosition()]);
-                    String m = margin.getText().toString().trim();
-                    o.put("margin", m.isEmpty() ? "0" : m);
-                    prefs.edit()
-                            .putString("o_copies", o.get("copies")).putString("o_parity", o.get("parity"))
-                            .putString("o_color", o.get("color")).putString("o_duplex", o.get("duplex"))
-                            .putString("o_paper", o.get("paper")).putString("o_orient", o.get("orient"))
-                            .putString("o_scale", o.get("scale")).putString("o_nup", o.get("nup"))
-                            .putString("o_quality", o.get("quality")).putString("o_margin", o.get("margin"))
-                            .apply();
-                    startUploads(list, o);
-                })
-                .setNegativeButton("إلغاء", (d, w) -> {
-                    if (launchedByShare) finish();
-                })
-                .show();
-    }
-
-    private void startUploads(final ArrayList<Uri> list, final Map<String, String> opts) {
-        new Thread(() -> {
-            for (Uri u : list) {
-                final String msg = upload(u, opts);
-                runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
-            }
-            if (launchedByShare) {
-                runOnUiThread(() -> web.postDelayed(this::finish, 1500));
-            }
-        }).start();
     }
 
     private String displayName(Uri uri) {
@@ -469,61 +438,12 @@ public class MainActivity extends Activity {
                 if (mime.contains("pdf")) name += ".pdf";
                 else if (mime.contains("png")) name += ".png";
                 else if (mime.contains("jpeg") || mime.contains("jpg")) name += ".jpg";
+                else if (mime.contains("webp")) name += ".webp";
+                else if (mime.equals("application/msword")) name += ".doc";
                 else if (mime.contains("word")) name += ".docx";
+                else if (mime.equals("text/plain")) name += ".txt";
             }
         }
         return name;
-    }
-
-    private void field(DataOutputStream out, String boundary, String name, String value) throws Exception {
-        out.writeBytes("--" + boundary + "\r\n");
-        out.writeBytes("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n");
-        out.write(value.getBytes("UTF-8"));
-        out.writeBytes("\r\n");
-    }
-
-    /** يرسل الملف إلى الكمبيوتر ويرجع رسالة النتيجة. */
-    private String upload(Uri uri, Map<String, String> opts) {
-        try {
-            String boundary = "----pc" + UUID.randomUUID();
-            HttpURLConnection c = (HttpURLConnection) new URL(server() + "/print").openConnection();
-            c.setConnectTimeout(8000);
-            c.setReadTimeout(120000);
-            c.setDoOutput(true);
-            c.setRequestMethod("POST");
-            c.setChunkedStreamingMode(0);
-            c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-
-            DataOutputStream out = new DataOutputStream(c.getOutputStream());
-            for (Map.Entry<String, String> e : opts.entrySet()) field(out, boundary, e.getKey(), e.getValue());
-            field(out, boundary, "pin", prefs.getString("pin", ""));
-            String pr = prefs.getString("printer", "");
-            if (!pr.isEmpty()) field(out, boundary, "printer", pr);
-            out.writeBytes("--" + boundary + "\r\n");
-            String fname = displayName(uri).replace("\"", "_").replace("\r", "").replace("\n", "");
-            out.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + fname + "\"\r\n").getBytes("UTF-8"));
-            out.writeBytes("Content-Type: application/octet-stream\r\n\r\n");
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                byte[] buf = new byte[16384];
-                int n;
-                while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
-            }
-            out.writeBytes("\r\n--" + boundary + "--\r\n");
-            out.flush();
-
-            int code = c.getResponseCode();
-            InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while (is != null && (n = is.read(buf)) > 0) bo.write(buf, 0, n);
-            try {
-                return new JSONObject(bo.toString("UTF-8")).optString("message", "HTTP " + code);
-            } catch (Exception e) {
-                return "HTTP " + code;
-            }
-        } catch (Exception e) {
-            return "تعذّر الاتصال بالكمبيوتر";
-        }
     }
 }

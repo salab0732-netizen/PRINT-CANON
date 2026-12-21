@@ -2,22 +2,29 @@
 WiFi Print Server — طباعة من الهاتف عبر الواي فاي إلى طابعة موصولة بالكمبيوتر (Windows)
 شغّله على الكمبيوتر، ثم افتح العنوان الظاهر من متصفح الهاتف.
 """
+import base64
+import io
 import os
+import secrets
 import shutil
 import socket
 import sys
 import tempfile
+import threading
+import time
 import uuid
 
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, render_template, render_template_string, request
 
-PORT = 8765
-APP_VERSION = "1.4.0"
+import webpdf
+from layout import MM, Geometry, UserError, crop, parse_options, plan, rotate_box
+
+PORT = int(os.environ.get("WIFIPRINT_PORT", 8765))  # المتغيّر للاختبار فقط
 REPO = "salab0732-netizen/PRINT-CANON"
 MAX_MB = 50
-ALLOWED = {".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".doc", ".docx"}
+ALLOWED = {".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".doc", ".docx", ".txt"}
 PREFERRED_PRINTER_HINT = "6030"  # يختار طابعة Canon LBP6030 تلقائيًا
 
 INTERACTIVE = sys.stdout is not None  # False عند التشغيل المخفي (pythonw)
@@ -29,28 +36,104 @@ if sys.stderr is None:
 IS_WINDOWS = sys.platform.startswith("win")
 if getattr(sys, "frozen", False):  # عند التشغيل كملف exe
     HERE = os.path.dirname(sys.executable)
+    RES = VERSION_DIR = sys._MEIPASS
 else:
-    HERE = os.path.dirname(os.path.abspath(__file__))
+    HERE = RES = os.path.dirname(os.path.abspath(__file__))
+    VERSION_DIR = os.path.dirname(HERE)
+with open(os.path.join(VERSION_DIR, "VERSION"), encoding="utf-8") as _f:
+    APP_VERSION = _f.read().strip()  # المصدر الوحيد لرقم الإصدار
+
 DATA_DIR = os.path.join(os.environ.get("APPDATA", HERE), "WiFiPrint")  # الإعدادات و pin.txt
 TMP_DIR = os.path.join(tempfile.gettempdir(), "wifi_print")
 os.makedirs(TMP_DIR, exist_ok=True)
 
-def read_pin():
-    for folder in (HERE, DATA_DIR):
-        try:
-            pin = open(os.path.join(folder, "pin.txt"), encoding="utf-8").read().strip()
-            if pin:
-                return pin
-        except OSError:
-            continue
-    return ""
-
-
-app = Flask(__name__)
+app = Flask(__name__, template_folder=os.path.join(RES, "templates"))
 app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 
 if IS_WINDOWS:
     import win32print  # pip install pywin32
+
+
+# ---------------------------------------------------------------- رمز PIN
+PIN_OFF = ("off", "none")  # يكتبها المستخدم في pin.txt لإلغاء الرمز عمدًا
+PIN_TRIES, PIN_WINDOW = 5, 300  # خمس محاولات خاطئة ثم انتظار خمس دقائق
+_memory_pin = ""
+_bad_pins = {}  # العنوان -> أوقات المحاولات الخاطئة
+_pin_lock = threading.Lock()
+
+
+def _pin_file():
+    for folder in (HERE, DATA_DIR):
+        try:
+            with open(os.path.join(folder, "pin.txt"), encoding="utf-8-sig") as f:
+                pin = f.read().strip()
+            if pin:
+                return pin
+        except (OSError, UnicodeDecodeError):
+            continue
+    return ""
+
+
+def ensure_pin():
+    """ينشئ رمزًا عشوائيًا إن لم يوجد. يرجع True إذا أُنشئ رمز جديد."""
+    global _memory_pin
+    if _pin_file():
+        return False
+    pin = f"{secrets.randbelow(10**6):06d}"
+    _memory_pin = pin  # يبقى الخادم محميًا حتى لو تعذّرت الكتابة
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(os.path.join(DATA_DIR, "pin.txt"), "w", encoding="utf-8") as f:
+            f.write(pin)
+    except OSError:
+        pass
+    return True
+
+
+def read_pin():
+    pin = _pin_file() or _memory_pin
+    return "" if pin.lower() in PIN_OFF else pin
+
+
+def check_pin():
+    pin = read_pin()
+    if not pin:
+        return
+    ip, now = request.remote_addr, time.monotonic()
+    with _pin_lock:
+        recent = [t for t in _bad_pins.get(ip, []) if now - t < PIN_WINDOW]
+        if len(recent) >= PIN_TRIES:
+            raise UserError("محاولات خاطئة كثيرة. انتظر خمس دقائق",
+                            "Trop d'essais incorrects. Attendez cinq minutes", 429)
+        given = request.form.get("pin", "").strip()
+        if secrets.compare_digest(given.encode(), pin.encode()):
+            _bad_pins.pop(ip, None)
+            return
+        if given:  # الحقل الفارغ ليس محاولة تخمين
+            _bad_pins[ip] = recent + [now]
+    raise UserError("رمز PIN غير صحيح", "Code PIN incorrect", 403)
+
+
+@app.before_request
+def same_origin_only():
+    """يمنع مواقع الإنترنت المفتوحة في متصفح على الشبكة من إرسال أوامر طباعة."""
+    origin = request.headers.get("Origin")
+    if request.method == "POST" and origin and urlsplit(origin).netloc != request.host:
+        raise UserError("طلب من موقع آخر مرفوض", "Requête d'un autre site refusée", 403)
+
+
+def lang():
+    return "fr" if request.values.get("lang") == "fr" else "ar"
+
+
+@app.errorhandler(UserError)
+def user_error(e):
+    return jsonify(ok=False, message=e.text(lang()), code=e.code), e.code
+
+
+@app.errorhandler(413)
+def too_large(_e):  # لا نقرأ النموذج هنا لأنه تجاوز الحد
+    return jsonify(ok=False, code=413, message=f"الملف أكبر من {MAX_MB} MB — Fichier trop volumineux"), 413
 
 
 # ---------------------------------------------------------------- الطابعات
@@ -59,7 +142,10 @@ def list_printers():
         return ["Canon LBP6030/6040/6018L (تجريبي)"], "Canon LBP6030/6040/6018L (تجريبي)"
     flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
     names = [p[2] for p in win32print.EnumPrinters(flags)]
-    default = win32print.GetDefaultPrinter() if names else ""
+    try:
+        default = win32print.GetDefaultPrinter() if names else ""
+    except Exception:  # noqa: BLE001 — لا توجد طابعة افتراضية
+        default = names[0]
     for n in names:
         if PREFERRED_PRINTER_HINT in n:
             default = n
@@ -67,146 +153,149 @@ def list_printers():
     return names, default
 
 
+def pick_printer():
+    printers, default = list_printers()
+    printer = request.form.get("printer") or default
+    if printer not in printers:
+        raise UserError("الطابعة غير موجودة", "Imprimante introuvable")
+    return printer
+
+
+def clean_name(n):
+    """أسماء ويندوز تنتهي بمحرف فارغ، وما بعده ليس من الاسم."""
+    return str(n).split("\0")[0].strip()
+
+
+def device_caps(printer):
+    out = {"papers": [], "bins": [], "duplex": True, "color": True}
+    if not IS_WINDOWS:
+        out["papers"] = [{"id": 9, "name": "A4", "w": 210.0, "h": 297.0}]
+        return out
+    try:
+        handle = win32print.OpenPrinter(printer)
+        try:
+            port = win32print.GetPrinter(handle, 2)["pPortName"]
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception:  # noqa: BLE001
+        return out
+
+    def dc(cap):
+        try:
+            return win32print.DeviceCapabilities(printer, port, cap)
+        except Exception:  # noqa: BLE001
+            return []
+
+    seen = set()
+    ids, names, sizes = dc(2) or [], dc(16) or [], dc(3) or []  # DC_PAPERS, DC_PAPERNAMES, DC_PAPERSIZE
+    for k, (i, n) in enumerate(zip(ids, names)):
+        n = clean_name(n)
+        if n and n not in seen:
+            seen.add(n)
+            size = sizes[k] if k < len(sizes) else {"x": 0, "y": 0}
+            out["papers"].append({"id": int(i), "name": n, "w": size["x"] / 10, "h": size["y"] / 10})
+    out["bins"] = [{"id": int(i), "name": clean_name(n)} for i, n in zip(dc(6) or [], dc(12) or [])]
+    out["duplex"] = dc(7) == 1  # DC_DUPLEX
+    out["color"] = dc(32) == 1  # DC_COLORDEVICE
+    return out
+
+
+def matching_paper(papers, size):
+    """رقم ورق الطابعة المطابق لمقاس الصفحة (بالبوصة) بفارق 3 مم، أو 0."""
+    w, h = sorted((size[0] * MM, size[1] * MM))
+    for p in papers:
+        pw, ph = sorted((p["w"], p["h"]))
+        if abs(pw - w) <= 3 and abs(ph - h) <= 3:
+            return p["id"]
+    return 0
+
+
 # ---------------------------------------------------------------- الطباعة
 DM_ORIENTATION, DM_PAPERSIZE, DM_DEFAULTSOURCE, DM_PRINTQUALITY = 0x1, 0x2, 0x200, 0x400
 DM_COLOR, DM_DUPLEX = 0x800, 0x1000
 RENDER_DPI = {"draft": 150, "normal": 200, "high": 300}
 DM_QUALITY = {"draft": -1, "normal": -3, "high": -4}  # DMRES_DRAFT / MEDIUM / HIGH
-
-
-def _num(form, name, default, lo, hi):
-    try:
-        v = int(float(form.get(name, default)))
-    except (TypeError, ValueError):
-        v = default
-    return max(lo, min(hi, v))
-
-
-def _choice(value, allowed, default):
-    return value if value in allowed else default
-
-
-def parse_options(form):
-    pages = "".join(c for c in form.get("pages", "") if c.isdigit() or c in ",-")
-    nup = _num(form, "nup", 1, 1, 9)
-    return {
-        "copies": _num(form, "copies", 1, 1, 99),
-        "collate": form.get("collate", "1") == "1",
-        "pages": pages,
-        "parity": _choice(form.get("parity"), ("all", "odd", "even"), "all"),
-        "reverse": str(form.get("reverse", "")).lower() in ("on", "1", "true"),
-        "paper": _num(form, "paper", 0, 0, 200),
-        "orient": _choice(form.get("orient"), ("auto", "portrait", "landscape"), "auto"),
-        "color": form.get("color", "color") != "gray",
-        "duplex": _num(form, "duplex", 0, 0, 2),  # 0 وجه واحد، 1 الحافة الطويلة، 2 القصيرة
-        "quality": _choice(form.get("quality"), ("draft", "normal", "high"), "normal"),
-        "scale": _choice(form.get("scale"), ("fit", "fill", "actual"), "fit"),
-        "margin": _num(form, "margin", 0, 0, 40),
-        "nup": nup if nup in (1, 2, 4, 6, 9) else 1,
-        "tray": _num(form, "tray", 0, 0, 1000),
-    }
-
-
-def parse_pages(spec, total):
-    """'1-3,5' -> [0,1,2,4] (فهارس تبدأ من 0). فارغ = كل الصفحات."""
-    if not spec:
-        return list(range(total))
-    out = []
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        a, _, b = part.partition("-")
-        try:
-            lo = int(a) if a else 1
-            hi = int(b) if b else (lo if "-" not in part else total)
-        except ValueError:
-            continue
-        out += [i - 1 for i in range(lo, hi + 1) if 1 <= i <= total]
-    return out or list(range(total))
-
-
-def select_pages(total, opts):
-    idx = parse_pages(opts["pages"], total)
-    if opts["parity"] == "odd":
-        idx = [i for i in idx if (i + 1) % 2 == 1]
-    elif opts["parity"] == "even":
-        idx = [i for i in idx if (i + 1) % 2 == 0]
-    if opts["reverse"]:
-        idx.reverse()
-    return idx
+MAX_PIXELS = 40_000_000
+RENDER_LOCK = threading.Lock()  # PyMuPDF لا يدعم عدة خيوط في الوقت نفسه
 
 
 class Source:
-    """مصدر الصفحات: PDF (يُرسم عند الطلب) أو صورة واحدة."""
+    """مصدر الصفحات: PDF أو صورة (وتُطبع كل صفحات TIFF)."""
 
-    def __init__(self, path, ext, dpi):
-        from PIL import Image, ImageOps
+    def __init__(self, path, ext, annots=True):
+        from PIL import Image
 
         self.kind = "pdf" if ext == ".pdf" else "img"
+        self.annots = annots
+        self._cache = None
         if self.kind == "pdf":
             import pymupdf
 
-            self.doc = pymupdf.open(path)
-            self.count = len(self.doc)
-            self.dpi = dpi
+            with RENDER_LOCK:
+                self.doc = pymupdf.open(path)
+                if self.doc.needs_pass:
+                    self.doc.close()
+                    raise UserError("الملف محمي بكلمة سر", "Le document est protégé par un mot de passe")
+                self.sizes = [(max(1, p.rect.width) / 72, max(1, p.rect.height) / 72) for p in self.doc]
         else:
-            img = Image.open(path)
-            raw_dpi = img.info.get("dpi", (96, 96))[0] or 96
-            self.img = ImageOps.exif_transpose(img).convert("RGB")
-            self.count = 1
-            self.dpi = raw_dpi if raw_dpi >= 30 else 96
+            self.doc = Image.open(path)
+            frames = getattr(self.doc, "n_frames", 1) if ext in (".tif", ".tiff") else 1
+            self.sizes = [self._frame_size(i) for i in range(frames)]
+        if not self.sizes:
+            self.close()
+            raise UserError("الملف فارغ", "Le document est vide")
 
-    def page(self, i):
-        if self.kind == "img":
-            return self.img
-        from PIL import Image
+    def _frame_size(self, i):
+        if i or getattr(self.doc, "n_frames", 1) > 1:
+            self.doc.seek(i)
+        dpi = self.doc.info.get("dpi") or (96, 96)
+        dx, dy = (float(d) if d and float(d) >= 30 else 96.0 for d in dpi[:2])
+        w, h = self.doc.width / dx, self.doc.height / dy
+        return (h, w) if self.doc.getexif().get(0x0112) in (5, 6, 7, 8) else (w, h)
 
-        pix = self.doc[i].get_pixmap(dpi=self.dpi, alpha=False)
-        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    def page(self, i, dpi):
+        """صورة الصفحة i بدقة dpi (بالنسبة لمقاسها الأصلي)."""
+        from PIL import Image, ImageOps
+
+        w, h = self.sizes[i]
+        dpi = max(20, min(dpi, (MAX_PIXELS / (w * h)) ** 0.5))
+        key = (i, round(dpi))
+        if self._cache and self._cache[0] == key:  # أوراق الملصق المتتالية من الصفحة نفسها
+            return self._cache[1]
+        if self.kind == "pdf":
+            with RENDER_LOCK:
+                p = self.doc[i]
+                if not self.annots:  # التعليقات فقط؛ حقول النماذج المعبأة تبقى
+                    for a in list(p.annots() or []):
+                        p.delete_annot(a)
+                pix = p.get_pixmap(dpi=round(dpi), alpha=False)
+                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        else:
+            if getattr(self.doc, "n_frames", 1) > 1:
+                self.doc.seek(i)
+            img = ImageOps.exif_transpose(self.doc)
+            if img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info:  # الشفاف أبيض لا أسود
+                img = img.convert("RGBA")
+                white = Image.new("RGBA", img.size, "white")
+                img = Image.alpha_composite(white, img)
+            img = img.convert("RGB")
+            limit = (max(1, round(w * dpi)), max(1, round(h * dpi)))
+            if img.width > limit[0]:
+                img = img.resize(limit, Image.LANCZOS)
+        self._cache = (key, img)
+        return img
 
     def close(self):
         if self.kind == "pdf":
+            with RENDER_LOCK:
+                self.doc.close()
+        else:
             self.doc.close()
-
-
-def compose(imgs, n):
-    """يجمع عدة صفحات في ورقة واحدة (2 / 4 / 6 / 9)."""
-    from PIL import Image, ImageDraw
-
-    cols, rows = {2: (2, 1), 4: (2, 2), 6: (3, 2), 9: (3, 3)}[n]
-    w, h = imgs[0].size
-    if w > h:
-        w, h = h, w
-    cw, ch = (h, w) if cols > rows else (w, h)  # 2 و 6: ورقة أفقية
-    sheet = Image.new("RGB", (cw, ch), "white")
-    gap = max(4, cw // 150)
-    cell_w = (cw - gap * (cols + 1)) // cols
-    cell_h = (ch - gap * (rows + 1)) // rows
-    d = ImageDraw.Draw(sheet)
-    for k, im in enumerate(imgs):
-        r, c = divmod(k, cols)
-        t = im.copy()
-        t.thumbnail((cell_w, cell_h))
-        x = gap + c * (cell_w + gap) + (cell_w - t.width) // 2
-        y = gap + r * (cell_h + gap) + (cell_h - t.height) // 2
-        sheet.paste(t, (x, y))
-        d.rectangle((x, y, x + t.width - 1, y + t.height - 1), outline=(200, 200, 200))
-    return sheet
-
-
-def render_sheet(src, group, opts):
-    imgs = [src.page(i) for i in group]
-    img = imgs[0] if len(imgs) == 1 else compose(imgs, opts["nup"])
-    if not opts["color"]:
-        img = img.convert("L")
-    return img
 
 
 def make_dc(printer, opts):
     """يُنشئ سياق الطباعة مع إعدادات الطابعة (ورق، وجهين، لون، جودة...)."""
     import win32gui
-    import win32print
     import win32ui
 
     handle = win32print.OpenPrinter(printer)
@@ -222,15 +311,11 @@ def make_dc(printer, opts):
     if opts["paper"]:
         dm.PaperSize = opts["paper"]
         dm.Fields |= DM_PAPERSIZE
-    if opts["orient"] != "auto":
-        dm.Orientation = 1 if opts["orient"] == "portrait" else 2
-        dm.Fields |= DM_ORIENTATION
+    dm.Orientation = 1  # الاتجاه يحسبه layout، فتبقى ورقة الطابعة عمودية دائمًا
+    dm.Fields |= DM_ORIENTATION
     dm.Color = 2 if opts["color"] else 1
     dm.Fields |= DM_COLOR
-    if opts["duplex"]:
-        dm.Duplex = 2 if opts["duplex"] == 1 else 3  # 2: الحافة الطويلة، 3: القصيرة
-    else:
-        dm.Duplex = 1
+    dm.Duplex = {0: 1, 1: 2, 2: 3}[opts["duplex"]]  # 2: الحافة الطويلة، 3: القصيرة
     dm.Fields |= DM_DUPLEX
     dm.PrintQuality = DM_QUALITY[opts["quality"]]
     dm.Fields |= DM_PRINTQUALITY
@@ -240,344 +325,359 @@ def make_dc(printer, opts):
     return win32ui.CreateDCFromHandle(win32gui.CreateDC("WINSPOOL", printer, dm))
 
 
-def draw_image(dc, img, box):
+def geometry(dc):
+    cap = dc.GetDeviceCaps
+    dx, dy = cap(88), cap(90)  # LOGPIXELSX/Y
+    pw, ph = cap(8) / dx, cap(10) / dy  # HORZRES/VERTRES
+    return Geometry(pw, ph, (cap(110) or cap(8)) / dx, (cap(111) or cap(10)) / dy, cap(112) / dx, cap(113) / dy)
+
+
+def tiles(src, sheet, geo, opts, dpi):
+    """يرسم صفحات الورقة: يعطي (صورة، مستطيل بالبوصة على ورقة الطابعة)."""
+    from PIL import Image, ImageDraw
+
+    for pl in sheet.placements:
+        img = src.page(pl.page, dpi * pl.scale)
+        part = crop(pl, img.size)
+        if part is None:
+            continue
+        px, box = part
+        img = img.crop(px)
+        if not opts["color"]:
+            img = img.convert("L")
+        if opts["toner"]:  # تفتيح حقيقي للألوان، لا يعتمد على برنامج تشغيل الطابعة
+            img = img.point(lambda v: 255 - int((255 - v) * 0.6))
+        if pl.border:
+            grey = 160 if img.mode == "L" else (160, 160, 160)
+            ImageDraw.Draw(img).rectangle((0, 0, img.width - 1, img.height - 1), outline=grey)
+        if sheet.rotated:
+            img = img.transpose(Image.Transpose.ROTATE_90)
+            box = rotate_box(box, geo)
+        yield img, box
+
+
+def prepare(src, printer, opts):
+    """يضبط الخيارات المرتبطة بالطابعة: الورق المطابق للصفحة والوجهان للكتيّب."""
+    opts = dict(opts)
+    caps = device_caps(printer)
+    if opts["autopaper"] and not opts["paper"]:
+        opts["paper"] = matching_paper(caps["papers"], src.sizes[0])
+    if opts["mode"] == "booklet":
+        opts["duplex"] = 2 if opts["side"] == "both" and caps["duplex"] else 0
+    return opts
+
+
+def print_job(src, printer, opts, title="Print Canon", dc_factory=make_dc, output=None):
     from PIL import ImageWin
 
-    ImageWin.Dib(img).draw(dc.GetHandleOutput(), box)
-
-
-def place(img, pw, ph, dpi_dev, src_dpi, opts):
-    """يحسب مستطيل الرسم داخل مساحة الطباعة حسب الاتجاه والمقياس والهوامش."""
-    m = int(opts["margin"] * dpi_dev / 25.4)
-    aw, ah = max(1, pw - 2 * m), max(1, ph - 2 * m)
-    if opts["orient"] == "auto" and (img.width > img.height) != (pw > ph):
-        img = img.rotate(90, expand=True)
-    if opts["scale"] == "fill":
-        s = max(aw / img.width, ah / img.height)
-    elif opts["scale"] == "actual":
-        s = dpi_dev / float(src_dpi)
-    else:
-        s = min(aw / img.width, ah / img.height)
-    w, h = max(1, int(img.width * s)), max(1, int(img.height * s))
-    x, y = m + (aw - w) // 2, m + (ah - h) // 2
-    return img, (x, y, x + w, y + h), (m, m, m + aw, m + ah)
-
-
-def print_job(src, sheets, printer, opts, title="WiFi Print", dc_factory=make_dc):
-    import win32con
-
     dc = dc_factory(printer, opts)
-    pw, ph = dc.GetDeviceCaps(win32con.HORZRES), dc.GetDeviceCaps(win32con.VERTRES)
-    dpi_dev = dc.GetDeviceCaps(win32con.LOGPIXELSX)
     n_pages = 0
-
-    def emit(img):
-        nonlocal n_pages
-        img, box, clip = place(img, pw, ph, dpi_dev, src.dpi, opts)
-        dc.StartPage()
-        try:
-            if opts["scale"] != "fit":
-                dc.IntersectClipRect(clip)
-        except Exception:  # noqa: BLE001
-            pass
-        draw_image(dc, img, box)
-        dc.EndPage()
-        n_pages += 1
-
-    dc.StartDoc(title)
     try:
-        if opts["collate"] and len(sheets) > 1:  # 1,2,3 ثم 1,2,3
-            for _ in range(opts["copies"]):
-                for g in sheets:
-                    emit(render_sheet(src, g, opts))
-        else:  # 1,1,1 ثم 2,2,2
-            for g in sheets:
-                img = render_sheet(src, g, opts)
+        geo = geometry(dc)
+        dx, dy = dc.GetDeviceCaps(88), dc.GetDeviceCaps(90)
+        sheets = plan(src.sizes, geo, opts)  # الأخطاء تظهر هنا قبل إرسال أي ورقة
+
+        def render(sheet):
+            return list(tiles(src, sheet, geo, opts, RENDER_DPI[opts["quality"]]))
+
+        def emit(parts):
+            nonlocal n_pages
+            dc.StartPage()
+            for img, (x0, y0, x1, y1) in parts:
+                box = (round(x0 * dx), round(y0 * dy), round(x1 * dx), round(y1 * dy))
+                ImageWin.Dib(img).draw(dc.GetHandleOutput(), box)
+            dc.EndPage()
+            n_pages += 1
+
+        if output:
+            dc.StartDoc(title, output)
+        else:
+            dc.StartDoc(title)
+        try:
+            if opts["collate"] and len(sheets) > 1:  # 1,2,3 ثم 1,2,3
                 for _ in range(opts["copies"]):
-                    emit(img)
-        dc.EndDoc()
-    except Exception:
-        dc.AbortDoc()
-        raise
+                    for s in sheets:
+                        emit(render(s))
+            else:  # 1,1,1 ثم 2,2,2
+                for s in sheets:
+                    parts = render(s)
+                    for _ in range(opts["copies"]):
+                        emit(parts)
+            dc.EndDoc()
+        except Exception:
+            dc.AbortDoc()
+            raise
     finally:
         dc.DeleteDC()
     return n_pages
 
 
+A4 = Geometry(200 / MM, 287 / MM, 210 / MM, 297 / MM, 5 / MM, 5 / MM)
+
+
+def preview_sheet(src, printer, opts, number):
+    """يرسم ورقة واحدة كما ستخرج من الطابعة. لا يرسل شيئًا للطابعة."""
+    from PIL import Image
+
+    geo = A4
+    if IS_WINDOWS:
+        dc = make_dc(printer, opts)
+        try:
+            geo = geometry(dc)
+        finally:
+            dc.DeleteDC()
+    sheets = plan(src.sizes, geo, opts)
+    number = max(0, min(number, len(sheets) - 1))
+    sheet = sheets[number]
+    dpi = 900 / max(geo.paper_w, geo.paper_h)
+    canvas = Image.new("RGB", (round(geo.paper_w * dpi), round(geo.paper_h * dpi)), "white")
+    for img, (x0, y0, x1, y1) in tiles(src, sheet, geo, opts, dpi):
+        w, h = max(1, round((x1 - x0) * dpi)), max(1, round((y1 - y0) * dpi))
+        canvas.paste(img.resize((w, h), Image.LANCZOS),
+                     (round((x0 + geo.off_x) * dpi), round((y0 + geo.off_y) * dpi)))
+    if sheet.rotated:  # نعرضها معتدلة للقراءة
+        canvas = canvas.transpose(Image.Transpose.ROTATE_270)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=82)
+    first = sheet.placements[0].page if sheet.placements else 0
+    paper = (geo.paper_h, geo.paper_w) if sheet.rotated else (geo.paper_w, geo.paper_h)
+
+    def mm(size):
+        return f"{size[0] * MM:.1f} × {size[1] * MM:.1f}"
+
+    return {
+        "image": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode(),
+        "sheet": number, "sheets": len(sheets), "total": len(src.sizes),
+        "pages": [p.page + 1 for p in sheet.placements], "page": first + 1,
+        "scale": round(sheet.placements[0].scale * 100) if sheet.placements else 100,
+        "doc": mm(src.sizes[first]), "paper": mm(paper),
+    }
+
+
 def word_to_pdf(path):
+    import pythoncom
     import win32com.client
 
     out = path + ".pdf"
-    word = win32com.client.Dispatch("Word.Application")  # يحتاج Microsoft Word
-    word.Visible = False
+    pythoncom.CoInitialize()
     try:
-        doc = word.Documents.Open(path, ReadOnly=True)
-        doc.ExportAsFixedFormat(out, 17)  # 17 = PDF
-        doc.Close(False)
+        word = win32com.client.DispatchEx("Word.Application")  # نسخة مستقلة عن Word المفتوح عند المستخدم
+        try:
+            word.Visible = False
+            word.DisplayAlerts = 0
+            word.AutomationSecurity = 3  # تعطيل وحدات الماكرو
+            doc = word.Documents.Open(path, ReadOnly=True)
+            doc.ExportAsFixedFormat(out, 17)  # 17 = PDF
+            doc.Close(False)
+        finally:
+            word.Quit()
     finally:
-        word.Quit()
+        pythoncom.CoUninitialize()
     return out
 
 
-def describe(opts):
-    return f"{opts['copies']} نسخة"
+# ---------------------------------------------------------------- الملفات المرفوعة
+DOC_TTL, MAX_DOCS = 30 * 60, 40
+_docs = {}  # رمز -> {path, ext, name, used, busy}
+_docs_lock = threading.Lock()
 
 
-def print_file(path, printer, opts):
-    ext = os.path.splitext(path)[1].lower()
-    if not IS_WINDOWS:
-        return f"[تجريبي] كان سيُطبع {os.path.basename(path)} على {printer} {opts}"
-
-    import pythoncom
-
-    pythoncom.CoInitialize()
-    extra = None
+def _remove(path):
     try:
-        if ext in (".doc", ".docx"):
-            extra = word_to_pdf(path)
-            path, ext = extra, ".pdf"
-        src = Source(path, ext, RENDER_DPI[opts["quality"]])
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def purge_docs():
+    now = time.monotonic()
+    with _docs_lock:
+        idle = sorted((k for k, d in _docs.items() if not d["busy"]), key=lambda k: _docs[k]["used"])
+        extra = len(_docs) - MAX_DOCS
+        for n, k in enumerate(idle):
+            if n < extra or now - _docs[k]["used"] > DOC_TTL:
+                _remove(_docs.pop(k)["path"])
+
+
+def clean_tmp():
+    """يحذف ما تركه تشغيل سابق في مجلد البرنامج المؤقت."""
+    for n in os.listdir(TMP_DIR):
+        path = os.path.join(TMP_DIR, n)
         try:
-            idx = select_pages(src.count, opts)
-            n = opts["nup"] if src.kind == "pdf" else 1
-            sheets = [idx[k:k + n] for k in range(0, len(idx), n)]
-            printed = print_job(src, sheets, printer, opts)
+            if time.time() - os.path.getmtime(path) > 2 * DOC_TTL:  # الأحدث قد يخص نسخة تعمل الآن
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def store_text(text):
+    """نص أو رابط من زر «مشاركة»: يتحول إلى PDF."""
+    path = os.path.join(TMP_DIR, uuid.uuid4().hex + ".pdf")
+    try:
+        if webpdf.is_link(text):
+            webpdf.link_to_pdf(text, path)
+        else:
+            webpdf.text_to_pdf(text, path)
+    except Exception:
+        _remove(path)
+        raise
+    return register(path, ".pdf", request.form.get("name") or " ".join(text.split())[:60])
+
+
+def store_upload():
+    if request.form.get("text"):
+        return store_text(request.form["text"])
+    up = request.files.get("file")
+    if not up or not up.filename:
+        raise UserError("لم يتم اختيار ملف", "Aucun fichier choisi")
+    ext = os.path.splitext(up.filename)[1].lower()
+    if ext not in ALLOWED:
+        raise UserError(f"نوع الملف {ext} غير مدعوم", f"Type de fichier {ext} non pris en charge")
+    path = os.path.join(TMP_DIR, uuid.uuid4().hex + ext)  # اسم عشوائي، لا نستخدم اسم المستخدم
+    up.save(path)
+    if ext in (".doc", ".docx"):
+        if not IS_WINDOWS:
+            _remove(path)
+            raise UserError("ملفات Word تحتاج ويندوز", "Les fichiers Word nécessitent Windows")
+        try:
+            pdf = word_to_pdf(path)
+        except Exception as e:  # noqa: BLE001
+            _remove(path + ".pdf")
+            raise UserError(f"تعذّر فتح ملف Word (يلزم Microsoft Word): {e}",
+                            f"Impossible d'ouvrir le fichier Word (Microsoft Word requis) : {e}", 500) from e
         finally:
-            src.close()
-        return f"تم إرسال {printed} ورقة للطابعة"
-    finally:
-        pythoncom.CoUninitialize()
-        if extra and os.path.exists(extra):
-            os.remove(extra)
+            _remove(path)
+        path, ext = pdf, ".pdf"
+    elif ext == ".txt":
+        try:
+            with open(path, "rb") as f:
+                text = webpdf.decode(f.read(2_000_001))
+            if len(text) > 1_000_000:
+                raise UserError("الملف النصي كبير جدًا", "Fichier texte trop long")
+            webpdf.text_to_pdf(text, path + ".pdf")
+        finally:
+            _remove(path)
+        path, ext = path + ".pdf", ".pdf"
+    return register(path, ext, os.path.basename(up.filename))
+
+
+def register(path, ext, name):
+    token = secrets.token_urlsafe(16)
+    title = "".join(c for c in name if c.isprintable())[:80] or "Print Canon"
+    with _docs_lock:
+        _docs[token] = {"path": path, "ext": ext, "name": title, "used": time.monotonic(), "busy": 0}
+    purge_docs()
+    t = threading.Timer(DOC_TTL + 5, purge_docs)
+    t.daemon = True
+    t.start()
+    return token
+
+
+def drop_doc(token):
+    with _docs_lock:
+        d = _docs.pop(token, None)
+    if d:
+        _remove(d["path"])
+
+
+class open_doc:
+    """يفتح ملفًا مرفوعًا ويمنع حذفه أثناء الاستعمال."""
+
+    def __init__(self, token, annots):
+        with _docs_lock:
+            self.d = _docs.get(token)
+            if not self.d:
+                raise UserError("انتهت صلاحية الملف، اختره من جديد", "Fichier expiré, choisissez-le à nouveau", 410)
+            self.d["busy"] += 1
+        self.annots = annots
+
+    def __enter__(self):
+        try:
+            self.src = Source(self.d["path"], self.d["ext"], self.annots)
+        except UserError:
+            self._release()
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._release()
+            raise UserError("تعذّر فتح الملف، قد يكون تالفًا", "Impossible d'ouvrir le fichier (endommagé ?)") from e
+        return self.src, self.d["name"]
+
+    def _release(self):
+        with _docs_lock:
+            self.d["busy"] -= 1
+            self.d["used"] = time.monotonic()
+
+    def __exit__(self, *_exc):
+        self.src.close()
+        self._release()
 
 
 # ---------------------------------------------------------------- الصفحة
-PAGE = """<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>طباعة عن بعد</title>
-<style>
-  *{box-sizing:border-box}
-  body{font-family:system-ui,Tahoma,sans-serif;margin:0;background:#f2f4f7;color:#1c2330}
-  header{background:#1f6feb;color:#fff;padding:18px;text-align:center;font-size:20px;font-weight:700}
-  main{max-width:520px;margin:16px auto;padding:0 14px 30px}
-  .card{background:#fff;border-radius:14px;padding:16px;box-shadow:0 1px 4px #0001;margin-bottom:14px}
-  label{display:block;font-size:14px;margin:12px 0 6px;color:#556}
-  select,input[type=number],input[type=text]{width:100%;padding:12px;border:1px solid #cfd6e0;border-radius:10px;font-size:16px;background:#fff}
-  .pick{display:block;text-align:center;border:2px dashed #1f6feb;color:#1f6feb;border-radius:12px;padding:26px 10px;font-size:17px;cursor:pointer;word-break:break-all}
-  .pick.has{background:#e8f0fe;border-style:solid}
-  input[type=file]{display:none}
-  .row{display:flex;gap:10px}.row>div{flex:1}
-  .chk{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:15px}
-  .chk label{margin:0;color:#1c2330}
-  details{margin-top:14px;border-top:1px solid #e6eaf0;padding-top:10px}
-  summary{cursor:pointer;color:#1f6feb;font-weight:700;padding:6px 0}
-  button{width:100%;padding:15px;margin-top:16px;border:0;border-radius:12px;background:#1f6feb;color:#fff;font-size:18px;font-weight:700}
-  button:disabled{background:#9db7e6}
-  #msg{margin-top:14px;padding:12px;border-radius:10px;display:none;font-size:15px;line-height:1.7}
-  .ok{background:#e6f6ea;color:#14692b}.err{background:#fdeaea;color:#a12626}
-</style>
-</head>
-<body>
-<header>🖨️ الطباعة من الهاتف</header>
-<main>
- <form id="f" class="card">
-  <label class="pick" id="pick" for="file">اضغط لاختيار ملف أو أكثر (PDF / صور / Word)</label>
-  <input type="file" id="file" name="file" multiple accept=".pdf,.jpg,.jpeg,.png,.bmp,.gif,.tif,.tiff,.doc,.docx,image/*,application/pdf">
-
-  {% if need_pin %}<label>رمز PIN</label><input type="text" name="pin" inputmode="numeric" autocomplete="off">{% endif %}
-
-  <label>الطابعة</label>
-  <select name="printer" id="printer">
-   {% for p in printers %}<option value="{{p}}" {{'selected' if p==default else ''}}>{{p}}</option>{% endfor %}
-  </select>
-
-  <div class="row">
-   <div><label>عدد النسخ</label><input type="number" name="copies" value="1" min="1" max="99"></div>
-   <div><label>الصفحات (اختياري)</label><input type="text" name="pages" placeholder="مثال: 1-3,5"></div>
-  </div>
-
-  <details>
-   <summary>⚙️ إعدادات متقدمة</summary>
-
-   <div class="row">
-    <div><label>أي الصفحات</label>
-     <select name="parity"><option value="all">الكل</option><option value="odd">الفردية فقط</option><option value="even">الزوجية فقط</option></select></div>
-    <div><label>ترتيب الصفحات</label>
-     <select name="reverse"><option value="">عادي</option><option value="on">عكسي</option></select></div>
-   </div>
-
-   <div class="row">
-    <div><label>تجميع النسخ</label>
-     <select name="collate"><option value="1">نعم (1،2،3 ثم 1،2،3)</option><option value="0">لا (1،1،1 ثم 2،2،2)</option></select></div>
-    <div><label>صفحات في الورقة</label>
-     <select name="nup"><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="6">6</option><option value="9">9</option></select></div>
-   </div>
-
-   <div class="row">
-    <div><label>حجم الورق</label><select name="paper" id="paper"><option value="0">الافتراضي</option></select></div>
-    <div><label>الاتجاه</label>
-     <select name="orient"><option value="auto">تلقائي</option><option value="portrait">عمودي</option><option value="landscape">أفقي</option></select></div>
-   </div>
-
-   <div class="row">
-    <div id="colorBox"><label>اللون</label>
-     <select name="color"><option value="color">ألوان</option><option value="gray">أبيض وأسود</option></select></div>
-    <div><label>الجودة</label>
-     <select name="quality"><option value="normal">عادية</option><option value="draft">مسودة (توفير حبر)</option><option value="high">عالية</option></select></div>
-   </div>
-
-   <div id="duplexBox"><label>الطباعة على الوجهين</label>
-    <select name="duplex"><option value="0">وجه واحد</option><option value="1">وجهان — الحافة الطويلة</option><option value="2">وجهان — الحافة القصيرة</option></select></div>
-
-   <div class="row">
-    <div><label>مقياس الطباعة</label>
-     <select name="scale"><option value="fit">ملاءمة الصفحة</option><option value="fill">ملء الصفحة (قص)</option><option value="actual">الحجم الفعلي</option></select></div>
-    <div><label>الهوامش (مم)</label><input type="number" name="margin" value="0" min="0" max="40"></div>
-   </div>
-
-   <div id="trayBox"><label>درج الورق</label><select name="tray" id="tray"><option value="0">تلقائي</option></select></div>
-  </details>
-
-  <button id="go" type="submit">طباعة</button>
-  <div id="msg"></div>
- </form>
- <p style="text-align:center;color:#99a;font-size:12px">Print Canon v{{ version }}</p>
-</main>
-<script>
-const f=document.getElementById('f'),file=document.getElementById('file'),pick=document.getElementById('pick'),
-      go=document.getElementById('go'),msg=document.getElementById('msg');
-const KEY='printSettings';
-function save(){
-  const o={};
-  for(const el of f.elements){
-    if(!el.name||el.type==='file'||el.name==='pages'||el.name==='printer')continue;
-    o[el.name]=el.type==='checkbox'?el.checked:el.value;
-  }
-  try{localStorage.setItem(KEY,JSON.stringify(o))}catch(e){}
-}
-function restore(){
-  let o={};try{o=JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){}
-  for(const k in o){const el=f.elements[k];if(el&&el.type!=='file'){if(el.type==='checkbox')el.checked=o[k];else el.value=o[k]}}
-}
-function fill(sel,items,first){
-  sel.innerHTML='';
-  const a=document.createElement('option');a.value='0';a.textContent=first;sel.appendChild(a);
-  (items||[]).forEach(i=>{const o=document.createElement('option');o.value=i.id;o.textContent=i.name;sel.appendChild(o)});
-}
-async function loadCaps(){
-  try{
-    const r=await fetch('/caps?printer='+encodeURIComponent(f.printer.value));
-    const c=await r.json();
-    fill(f.paper,c.papers,'الافتراضي');fill(f.tray,c.bins,'تلقائي');
-    document.getElementById('duplexBox').style.display=c.duplex?'block':'none';
-    document.getElementById('colorBox').style.display=c.color===false?'none':'block';
-    document.getElementById('trayBox').style.display=(c.bins&&c.bins.length)?'block':'none';
-  }catch(e){}
-  restore();
-}
-f.printer.onchange=loadCaps;
-loadCaps();
-file.onchange=()=>{
-  const n=file.files.length;
-  pick.textContent=n===0?'اضغط لاختيار ملف أو أكثر (PDF / صور / Word)':(n===1?('📄 '+file.files[0].name):('📄 '+n+' ملفات'));
-  pick.classList.toggle('has',n>0);
-};
-function show(t,ok){msg.textContent=t;msg.className=ok?'ok':'err';msg.style.display='block'}
-f.onsubmit=async e=>{
-  e.preventDefault();
-  if(!file.files.length){show('اختر ملفًا أولًا',false);return}
-  save();
-  go.disabled=true;msg.style.display='none';
-  const results=[];let allOk=true;
-  for(let i=0;i<file.files.length;i++){
-    go.textContent='جارٍ الإرسال '+(i+1)+'/'+file.files.length+'…';
-    const fd=new FormData(f);fd.delete('file');fd.append('file',file.files[i]);
-    try{
-      const r=await fetch('/print',{method:'POST',body:fd});
-      const j=await r.json();
-      results.push(file.files[i].name+': '+j.message);if(!j.ok)allOk=false;
-    }catch(x){results.push(file.files[i].name+': تعذّر الاتصال بالكمبيوتر');allOk=false}
-  }
-  show(results.join('\\n'),allOk);msg.style.whiteSpace='pre-line';
-  go.disabled=false;go.textContent='طباعة';
-};
-</script>
-</body></html>"""
-
-
 @app.get("/")
 def index():
     printers, default = list_printers()
-    return render_template_string(PAGE, printers=printers, default=default, need_pin=bool(read_pin()), version=APP_VERSION)
+    return render_template("index.html", printers=printers, default=default,
+                           need_pin=bool(read_pin()), version=APP_VERSION, max_mb=MAX_MB)
 
 
 @app.get("/caps")
 def caps():
     """قدرات الطابعة: أحجام الورق، الأدراج، الوجهان، الألوان."""
-    printer = request.args.get("printer", "")
-    if not IS_WINDOWS:
-        return jsonify(papers=[{"id": 9, "name": "A4"}, {"id": 1, "name": "Letter"}], bins=[], duplex=True, color=True)
-    papers, bins, duplex, color = [], [], True, True
+    return jsonify(device_caps(request.args.get("printer", "")))
+
+
+@app.post("/upload")
+def do_upload():
+    check_pin()
+    token = store_upload()
     try:
-        handle = win32print.OpenPrinter(printer)
+        with open_doc(token, True) as (src, name):
+            return jsonify(ok=True, token=token, name=name, total=len(src.sizes))
+    except UserError:
+        drop_doc(token)
+        raise
+
+
+@app.post("/preview")
+def do_preview():
+    check_pin()
+    printer, opts = pick_printer(), parse_options(request.form)
+    try:
+        number = int(request.form.get("sheet", 0))
+    except ValueError:
+        number = 0
+    with open_doc(request.form.get("token", ""), opts["annots"]) as (src, _name):
         try:
-            port = win32print.GetPrinter(handle, 2)["pPortName"]
-        finally:
-            win32print.ClosePrinter(handle)
-
-        def dc(cap):
-            try:
-                return win32print.DeviceCapabilities(printer, port, cap)
-            except Exception:  # noqa: BLE001
-                return []
-
-        seen = set()
-        for i, n in zip(dc(2), dc(16)):  # DC_PAPERS, DC_PAPERNAMES
-            n = str(n).strip("\\x00 ").strip()
-            if n and n not in seen:
-                seen.add(n)
-                papers.append({"id": int(i), "name": n})
-        bins = [{"id": int(i), "name": str(n).strip("\\x00 ").strip()} for i, n in zip(dc(6), dc(12))]
-        duplex = bool(dc(7))   # DC_DUPLEX
-        color = bool(dc(32))   # DC_COLORDEVICE
-    except Exception:  # noqa: BLE001
-        pass
-    return jsonify(papers=papers, bins=bins, duplex=duplex, color=color)
+            return jsonify(ok=True, **preview_sheet(src, printer, prepare(src, printer, opts), number))
+        except UserError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise UserError(f"تعذّرت المعاينة: {e}", f"Aperçu impossible : {e}", 500) from e
 
 
 @app.post("/print")
 def do_print():
-    pin = read_pin()
-    if pin and request.form.get("pin", "").strip() != pin:
-        return jsonify(ok=False, message="رمز PIN غير صحيح"), 403
-
-    up = request.files.get("file")
-    if not up or not up.filename:
-        return jsonify(ok=False, message="لم يتم اختيار ملف"), 400
-
-    ext = os.path.splitext(up.filename)[1].lower()
-    if ext not in ALLOWED:
-        return jsonify(ok=False, message=f"نوع الملف {ext or ''} غير مدعوم"), 400
-
-    printers, default = list_printers()
-    printer = request.form.get("printer") or default
-    if printer not in printers:
-        return jsonify(ok=False, message="الطابعة غير موجودة"), 400
-
-    opts = parse_options(request.form)
-    path = os.path.join(TMP_DIR, uuid.uuid4().hex + ext)  # اسم عشوائي، لا نستخدم اسم المستخدم
-    up.save(path)
+    check_pin()
+    printer, opts = pick_printer(), parse_options(request.form)
+    sent = request.form.get("token")
+    token = sent or store_upload()  # التطبيق القديم يرسل الملف مباشرة
     try:
-        return jsonify(ok=True, message="✅ " + print_file(path, printer, opts))
+        with open_doc(token, opts["annots"]) as (src, name):
+            opts = prepare(src, printer, opts)
+            if IS_WINDOWS:
+                n = print_job(src, printer, opts, title=name)
+            else:
+                n = len(plan(src.sizes, A4, opts)) * opts["copies"]
+    except UserError:
+        raise
     except Exception as e:  # noqa: BLE001
-        return jsonify(ok=False, message=f"خطأ: {e}"), 500
+        raise UserError(f"خطأ: {e}", f"Erreur : {e}", 500) from e
     finally:
-        import threading
-
-        threading.Timer(60, lambda: os.path.exists(path) and os.remove(path)).start()
+        if not sent:
+            drop_doc(token)
+    unit = ("وجه", "face(s)") if opts["duplex"] else ("ورقة", "feuille(s)")
+    text = f"✅ {n} {unit[1]} envoyée(s) à l'imprimante" if lang() == "fr" else f"✅ تم إرسال {n} {unit[0]} للطابعة"
+    return jsonify(ok=True, message=text, printed=n)
 
 
 # ---------------------------------------------------------------- رمز QR
@@ -591,7 +691,7 @@ QR_PAGE = """<!doctype html>
  ol{text-align:right;line-height:2;padding-right:22px}
  code{background:#eef2f8;padding:2px 8px;border-radius:6px;direction:ltr;display:inline-block}
 </style></head><body>
-<header>🖨️ ربط الهاتف بالكمبيوتر</header>
+<header>🖨️ ربط الهاتف بالكمبيوتر<br><small dir="ltr">Connecter le téléphone</small></header>
 <div class="card">
  <div class="qr">{{ svg|safe }}</div>
  <ol>
@@ -599,8 +699,14 @@ QR_PAGE = """<!doctype html>
   <li>اضغط القائمة ⋮ ← «تغيير عنوان الكمبيوتر» ← «مسح QR».</li>
   <li>وجّه الكاميرا إلى الرمز من مسافة 20–30 سم، وقلّل إضاءة الانعكاس على الشاشة.</li>
  </ol>
+ <ol dir="ltr" style="text-align:left;padding:0 0 0 22px">
+  <li>Ouvrez l'application <b>Print Canon</b> sur le téléphone.</li>
+  <li>Menu ⋮ → « Changer l'adresse du PC » → « Scanner le QR ».</li>
+  <li>Visez le code à 20–30 cm de l'écran.</li>
+ </ol>
  <p>العناوين: {% for h in hosts %}<code>{{h}}:{{port}}</code> {% endfor %}</p>
- {% if pin %}<p>رمز PIN مُضمَّن في الرمز.</p>{% endif %}
+ {% if pin %}<p>رمز PIN — Code PIN : <code style="font-size:22px">{{ pin }}</code></p>
+ <p>الرمز مُضمَّن في QR. اكتبه يدويًا فقط عند استعمال المتصفح.<br><span dir="ltr">Déjà inclus dans le QR ; à saisir seulement depuis un navigateur.</span></p>{% endif %}
 </div></body></html>"""
 
 
@@ -621,7 +727,9 @@ def ping():
 
 @app.get("/qr")
 def qr_page():
-    if request.remote_addr not in ("127.0.0.1", "::1"):
+    # فحص Host يمنع موقعًا خارجيًا من قراءة الرمز عبر تحويل اسم نطاقه إلى 127.0.0.1
+    if request.remote_addr not in ("127.0.0.1", "::1") or urlsplit("//" + request.host).hostname not in (
+            "127.0.0.1", "localhost", "::1"):
         return "هذه الصفحة تُفتح من الكمبيوتر نفسه فقط", 403
     import segno
 
@@ -633,7 +741,8 @@ def qr_page():
         params["pin"] = read_pin()
     payload = "printcanon://c?" + urlencode(params, safe=",")
     svg = segno.make(payload, error="l").svg_inline(scale=10, border=4, dark="#000", light="#fff")
-    return render_template_string(QR_PAGE, svg=svg, hosts=hosts, port=PORT, pin=bool(read_pin()))
+    return render_template_string(QR_PAGE, svg=svg, hosts=hosts, port=PORT, pin=read_pin())
+
 
 # ---------------------------------------------------------------- التشغيل
 def local_ips():
@@ -783,7 +892,6 @@ def run_server():
 
 def tray_main():
     global _mutex
-    import threading
 
     import win32api
     import win32event
@@ -800,11 +908,15 @@ def tray_main():
     first = not os.path.exists(flag)
     if first:  # أول تشغيل: فعّل التشغيل مع ويندوز وافتح صفحة الربط
         set_autostart(True)
-        open(flag, "w").write("1")
-        threading.Timer(2.0, open_qr_page).start()
+        with open(flag, "w") as f:
+            f.write("1")
     elif autostart_value() is not None and autostart_value() != run_command():
         set_autostart(True)  # الملف انتقل لمكان آخر: صحّح المسار
 
+    new_pin = ensure_pin()
+    if first or new_pin:  # رمز جديد: يجب مسح QR من جديد
+        threading.Timer(2.0, open_qr_page).start()
+    clean_tmp()
     threading.Thread(target=run_server, daemon=True).start()
 
     try:
@@ -844,19 +956,17 @@ def tray_main():
             threading.Thread(target=work, daemon=True).start()
 
         menu = pystray.Menu(
-            pystray.MenuItem("ربط هاتف (رمز QR)", lambda i, it: open_qr_page(), default=True),
-            pystray.MenuItem(lambda item: f"⬆️ تحديث إلى {_update['tag']}", do_update,
+            pystray.MenuItem("ربط هاتف (QR) — Connecter un téléphone", lambda i, it: open_qr_page(), default=True),
+            pystray.MenuItem(lambda item: f"⬆️ تحديث — Mettre à jour : {_update['tag']}", do_update,
                              visible=lambda item: bool(_update["tag"])),
-            pystray.MenuItem("التحقق من التحديثات", manual_check),
-            pystray.MenuItem("التشغيل مع ويندوز", toggle_auto, checked=lambda item: autostart_value() is not None),
-            pystray.MenuItem("مجلد الإعدادات (PIN)", open_settings),
-            pystray.MenuItem("خروج", quit_app),
+            pystray.MenuItem("التحقق من التحديثات — Mises à jour", manual_check),
+            pystray.MenuItem("التشغيل مع ويندوز — Démarrer avec Windows", toggle_auto, checked=lambda item: autostart_value() is not None),
+            pystray.MenuItem("مجلد الإعدادات (PIN) — Paramètres", open_settings),
+            pystray.MenuItem("خروج — Quitter", quit_app),
         )
         icon = pystray.Icon("WiFiPrint", make_tray_icon(), "Print Canon — يعمل في الخلفية", menu)
 
         def auto_check(ic):
-            import time
-
             time.sleep(8)
             while True:
                 tag = check_update()
@@ -867,11 +977,12 @@ def tray_main():
         def setup(ic):
             ic.visible = True
             threading.Thread(target=auto_check, args=(ic,), daemon=True).start()
-            if first:
-                try:
-                    ic.notify("البرنامج يعمل في الخلفية. اضغط الأيقونة لربط الهاتف.", "Print Canon")
-                except Exception:  # noqa: BLE001
-                    pass
+            if new_pin:
+                notify(ic, "أُنشئ رمز PIN لحماية الطابعة. امسح رمز QR من الهاتف مرة أخرى.\n"
+                           "Code PIN créé : scannez à nouveau le QR.")
+            elif first:
+                notify(ic, "البرنامج يعمل في الخلفية. اضغط الأيقونة لربط الهاتف.\n"
+                           "Le programme tourne en arrière-plan.")
 
         icon.run(setup)
     except Exception:  # noqa: BLE001
@@ -880,14 +991,14 @@ def tray_main():
 
 
 def console_main():
+    ensure_pin()
+    clean_tmp()
     print("=" * 50)
     print("Open one of these addresses in the phone browser:")
     for ip in local_ips():
         print(f"   http://{ip}:{PORT}")
     print("=" * 50)
     if INTERACTIVE:
-        import threading
-
         threading.Timer(1.5, open_qr_page).start()
     run_server()
 

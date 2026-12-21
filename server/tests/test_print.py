@@ -1,0 +1,320 @@
+"""اختبارات لا تحتاج طابعة ولا ترسل أي ورقة. التشغيل: python -m pytest server/tests"""
+import io
+import os
+import sys
+import tempfile
+
+import pytest
+
+_tmp = tempfile.mkdtemp(prefix="pc_test_")
+os.environ["APPDATA"] = _tmp  # لا نلمس إعدادات البرنامج المثبّت
+tempfile.tempdir = _tmp
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import app as srv  # noqa: E402
+import layout  # noqa: E402
+from layout import UserError, parse_options, parse_pages, plan  # noqa: E402
+
+PW, PH = 8.27, 11.69
+GEO = srv.A4
+
+
+def opts(**kw):
+    return parse_options({k: str(v) for k, v in kw.items()})
+
+
+def pdf(pages=3, size=(595, 842)):
+    import pymupdf
+
+    d = pymupdf.open()
+    for i in range(pages):
+        d.new_page(width=size[0], height=size[1]).insert_text((72, 100), f"page {i + 1}", fontsize=40)
+    return d.tobytes()
+
+
+# ------------------------------------------------ الصفحات
+@pytest.mark.parametrize("spec,want", [
+    ("", [0, 1, 2, 3, 4]), ("1-3,5", [0, 1, 2, 4]), ("٢،٤", [1, 3]), ("4-", [3, 4]), ("-2", [0, 1]),
+    ("3-10", [2, 3, 4]), ("3-1", [2, 1, 0]), (" 2 - 3 ", [1, 2]), ("1-999999999", [0, 1, 2, 3, 4]),
+    ("10-4", [4, 3]),
+])
+def test_pages(spec, want):
+    assert parse_pages(spec, 5) == want
+
+
+@pytest.mark.parametrize("spec", ["10", "0", "abc", "1-x", "-", "7-9", "9-7", ",", "1--3"])
+def test_bad_range_never_prints_everything(spec):
+    with pytest.raises(UserError):
+        parse_pages(spec, 5)
+
+
+def test_parity_without_match():
+    with pytest.raises(UserError):
+        layout.select_pages(1, opts(parity="even"))
+
+
+# ------------------------------------------------ التخطيط
+def test_fit_and_auto_landscape():
+    s = plan([(PW, PH), (PH, PW)], GEO, opts())
+    assert [x.rotated for x in s] == [False, True]
+    for sh in s:
+        lw, lh = (GEO.ph, GEO.pw) if sh.rotated else (GEO.pw, GEO.ph)
+        b = sh.placements[0].box
+        assert b[0] >= -1e-6 and b[1] >= -1e-6 and b[2] <= lw + 1e-6 and b[3] <= lh + 1e-6
+
+
+def test_actual_shrink_custom():
+    small, big = (4, 4), (20, 20)
+    assert plan([small], GEO, opts(scale="actual"))[0].placements[0].scale == 1
+    assert plan([small], GEO, opts(scale="shrink"))[0].placements[0].scale == 1
+    assert plan([big], GEO, opts(scale="shrink"))[0].placements[0].scale < 0.5
+    assert plan([small], GEO, opts(scale="custom", percent=50))[0].placements[0].scale == 0.5
+
+
+@pytest.mark.parametrize("n,sheets", [(2, 4), (4, 2), (6, 2), (9, 1), (16, 1)])
+def test_multiple(n, sheets):
+    s = plan([(PW, PH)] * 7, GEO, opts(nup=n))  # بلا mode كما يرسل التطبيق القديم
+    assert len(s) == sheets
+    assert [p.page for x in s for p in x.placements] == list(range(7))
+
+
+def test_rtl_mirrors_columns():
+    a = plan([(PW, PH)] * 2, GEO, opts(nup=2))[0].placements
+    b = plan([(PW, PH)] * 2, GEO, opts(nup=2, rtl=1))[0].placements
+    assert a[0].box[0] < a[1].box[0] and b[0].box[0] > b[1].box[0]
+
+
+def test_booklet():
+    assert layout.booklet_order(range(8)) == [[7, 0], [1, 6], [5, 2], [3, 4]]
+    assert layout.booklet_order(range(5), "front") == [[None, 0], [None, 2]]
+    assert layout.booklet_order(range(5), "back") == [[1, None], [3, 4]]
+    n = [len(plan([(PW, PH)] * 1, GEO, opts(mode="booklet", side=s))) for s in ("both", "front", "back")]
+    assert n == [2, 1, 1]
+
+
+def test_poster_covers_page():
+    s = plan([(PW, PH)], GEO, opts(mode="poster", poster=200))
+    assert 4 <= len(s) <= 9
+    seen = 0
+    for sh in s:
+        px, _ = layout.crop(sh.placements[0], (1000, 1400))
+        seen += (px[2] - px[0]) * (px[3] - px[1])
+    assert seen >= 1000 * 1400  # التداخل يزيد ولا ينقص
+    with pytest.raises(UserError):
+        plan([(PW, PH)], GEO, opts(mode="poster", poster=1000, margin=40))
+
+
+# ------------------------------------------------ أسماء ويندوز
+def test_names_keep_zero_and_x():
+    assert srv.clean_name("Envelope #10\0\0") == "Envelope #10"
+    assert srv.clean_name("A0\0") == "A0"
+    assert srv.clean_name("8x10\0junk") == "8x10"
+
+
+def test_matching_paper():
+    papers = [{"id": 9, "w": 210, "h": 297}, {"id": 11, "w": 148.5, "h": 210}]
+    assert srv.matching_paper(papers, (PH, PW)) == 9
+    assert srv.matching_paper(papers, (5.83, 8.27)) == 11
+    assert srv.matching_paper(papers, (3, 3)) == 0
+
+
+# ------------------------------------------------ الملفات
+def test_tiff_all_pages(tmp_path):
+    from PIL import Image
+
+    p = tmp_path / "x.tiff"
+    f = [Image.new("RGB", (200, 300), c) for c in ("red", "green", "blue")]
+    f[0].save(p, save_all=True, append_images=f[1:], dpi=(100, 100))
+    s = srv.Source(str(p), ".tiff")
+    assert len(s.sizes) == 3 and s.sizes[0] == pytest.approx((2, 3))
+    assert [s.page(i, 100).getpixel((9, 9)) for i in range(3)] == [(255, 0, 0), (0, 128, 0), (0, 0, 255)]
+    s.close()
+
+
+def test_transparent_png_is_white(tmp_path):
+    from PIL import Image
+
+    p = tmp_path / "x.png"
+    Image.new("RGBA", (50, 50), (0, 0, 0, 0)).save(p)
+    s = srv.Source(str(p), ".png")
+    assert s.page(0, 96).getpixel((5, 5)) == (255, 255, 255)
+    s.close()
+
+
+def test_comments_hidden_but_form_kept(tmp_path):
+    import pymupdf
+
+    d = pymupdf.open()
+    pg = d.new_page()
+    pg.draw_rect((0, 0, 1, 1))
+    pg.add_rect_annot((50, 50, 150, 150)).update(fill_color=(1, 0, 0))
+    w = pymupdf.Widget()
+    w.field_name, w.field_type, w.rect = "a", pymupdf.PDF_WIDGET_TYPE_TEXT, pymupdf.Rect(300, 300, 500, 340)
+    w.fill_color, w.field_value = (0, 0, 1), "x"
+    pg.add_widget(w)
+    p = tmp_path / "a.pdf"
+    d.save(p)
+    for show, red in ((True, True), (False, False)):
+        s = srv.Source(str(p), ".pdf", show)
+        img = s.page(0, 72)
+        assert (img.getpixel((100, 100)) == (255, 0, 0)) == red
+        assert img.getpixel((480, 335)) == (0, 0, 255)
+        s.close()
+
+
+# ------------------------------------------------ الخادم
+PRINTER = "T"
+
+
+@pytest.fixture
+def web(monkeypatch):
+    jobs = []
+    monkeypatch.setattr(srv, "list_printers", lambda: ([PRINTER], PRINTER))
+    monkeypatch.setattr(srv, "read_pin", lambda: "1234")
+    monkeypatch.setattr(srv, "IS_WINDOWS", True)
+    monkeypatch.setattr(srv, "device_caps", lambda p: {"papers": [], "bins": [], "duplex": False, "color": False})
+
+    def job(src, printer, o, title=""):
+        n = len(plan(src.sizes, GEO, o)) * o["copies"]
+        jobs.append((title, n))
+        return n
+    monkeypatch.setattr(srv, "print_job", job)
+    srv._bad_pins.clear()
+    c = srv.app.test_client()
+    c.jobs = jobs
+    return c
+
+
+def up(data, name="a.pdf", **kw):
+    return dict({"pin": "1234", "file": (io.BytesIO(data), name)}, **kw)
+
+
+def test_upload_then_print(web):
+    r = web.post("/upload", data=up(pdf())).get_json()
+    assert r["ok"] and r["total"] == 3
+    r = web.post("/print", data={"pin": "1234", "token": r["token"], "pages": "2", "copies": "2"}).get_json()
+    assert r["ok"] and web.jobs == [("a.pdf", 2)]
+
+
+def test_old_app_direct_upload_leaves_no_file(web):
+    before = set(os.listdir(srv.TMP_DIR))
+    assert web.post("/print", data=up(pdf(), nup="2")).get_json()["ok"]
+    assert web.jobs == [("a.pdf", 2)] and set(os.listdir(srv.TMP_DIR)) == before
+
+
+def test_bad_range_message_in_both_languages(web):
+    for lang, word in (("fr", "Pages introuvables"), ("ar", "غير موجودة")):
+        r = web.post("/print", data=up(pdf(5), pages="10", lang=lang))
+        assert r.status_code == 400 and word in r.get_json()["message"]
+    assert web.jobs == []
+
+
+def test_pin_lockout(web):
+    for _ in range(5):
+        assert web.post("/print", data=up(pdf(), pin="0")).status_code == 403
+    assert web.post("/print", data=up(pdf())).status_code == 429  # حتى الرمز الصحيح ينتظر
+    assert web.jobs == []
+
+
+def test_empty_pin_is_refused_but_not_counted(web):
+    for _ in range(7):
+        assert web.post("/print", data=up(pdf(), pin="")).status_code == 403
+    assert web.post("/print", data=up(pdf())).status_code == 200
+
+
+def test_other_site_blocked(web):
+    assert web.post("/print", data=up(pdf()), headers={"Origin": "https://evil.example"}).status_code == 403
+    assert web.post("/print", data=up(pdf()), headers={"Origin": "http://localhost"}).status_code == 200
+
+
+def test_qr_page_hides_pin_from_others(web):
+    assert web.get("/qr", headers={"Host": "evil.example"}).status_code == 403
+    assert web.get("/qr", environ_base={"REMOTE_ADDR": "192.168.1.9"}).status_code == 403
+    assert "1234" in web.get("/qr", headers={"Host": "127.0.0.1:8765"}).get_data(as_text=True)
+
+
+def test_broken_and_unknown_files(web):
+    assert web.post("/upload", data=up(b"garbage")).status_code == 400
+    assert web.post("/upload", data=up(b"x", "a.exe")).status_code == 400
+    assert web.post("/preview", data={"pin": "1234", "token": "nope"}).status_code == 410
+
+
+def test_pin_created_once(monkeypatch):
+    monkeypatch.setattr(srv, "HERE", _tmp)
+    monkeypatch.setattr(srv, "DATA_DIR", os.path.join(_tmp, "cfg"))
+    assert srv.ensure_pin() is True
+    pin = srv.read_pin()
+    assert len(pin) == 6 and pin.isdigit() and srv.ensure_pin() is False and srv.read_pin() == pin
+    with open(os.path.join(_tmp, "cfg", "pin.txt"), "w") as f:
+        f.write("off")
+    assert srv.read_pin() == "" and srv.ensure_pin() is False
+
+
+# ------------------------------------------------ طباعة حقيقية إلى ملف PDF عبر ويندوز
+@pytest.mark.skipif(not srv.IS_WINDOWS or "Microsoft Print to PDF" not in srv.list_printers()[0],
+                    reason="يحتاج Microsoft Print to PDF")
+@pytest.mark.parametrize("kw,pages", [
+    ({}, 3), ({"copies": 2, "collate": 0, "pages": "1-2"}, 4), ({"nup": 2, "mode": "multiple"}, 2),
+    ({"mode": "booklet"}, 2), ({"mode": "poster", "pages": "1", "poster": 150}, None),
+    ({"color": "gray", "toner": 1}, 3),
+])
+def test_real_windows_print(tmp_path, kw, pages):
+    import time
+
+    import pymupdf
+
+    p, out = tmp_path / "a.pdf", tmp_path / "out.pdf"
+    p.write_bytes(pdf())
+    src = srv.Source(str(p), ".pdf")
+    printer = "Microsoft Print to PDF"
+    o = srv.prepare(src, printer, opts(paper=9, **kw))
+    n = srv.print_job(src, printer, o, title="فاتورة رقم 1.pdf", output=str(out))
+    src.close()
+    assert pages is None or n == pages
+    for _ in range(100):
+        try:
+            with pymupdf.open(out) as d:
+                assert len(d) == n
+                pix = d[0].get_pixmap(dpi=30)
+                assert min(pix.samples) < 200 or pix.samples.count(b"\xff") < len(pix.samples)
+            return
+        except (pymupdf.FileDataError, pymupdf.FileNotFoundError, pymupdf.EmptyFileError):
+            time.sleep(0.2)
+    pytest.fail("لم يُكتب ملف PDF")
+
+
+# ------------------------------------------------ النصوص والروابط
+def test_link_detection_and_text_encoding():
+    import webpdf as w
+
+    assert w.is_link(" https://example.com/a?b=1 ") and not w.is_link("انظر https://example.com")
+    assert not w.is_link("file:///c:/x") and not w.is_link("--flag")
+    assert w.decode("سلام".encode("utf-8-sig")) == w.decode("سلام".encode("utf-16")) == "سلام"
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:8765/qr", "http://localhost/", "http://192.168.1.1/", "http://100.64.0.1/", "http://[::1]/",
+    "http://2130706433/", "file:///c:/windows/win.ini", "http://user:pw@example.com/", "http://a:99999/",
+])
+def test_local_links_refused(url):
+    import webpdf as w
+
+    with pytest.raises(UserError):
+        w.check_link(url)
+
+
+@pytest.mark.skipif(not srv.IS_WINDOWS, reason="يحتاج Edge")
+def test_real_text_to_pdf(web):
+    text = "\n".join(f"{i} هذه فقرة عربية طويلة للتجربة <b> & français." for i in range(120))
+    for data in ({"pin": "1234", "text": text}, up(text.encode(), "a.txt")):
+        r = web.post("/upload", data=data).get_json()
+        assert r["ok"] and r["total"] > 1, r
+    assert not [n for n in os.listdir(srv.TMP_DIR) if n.endswith((".html", ".txt"))]
+
+
+def test_webp_image(web):
+    from PIL import Image
+
+    b = io.BytesIO()
+    Image.new("RGB", (90, 60), "red").save(b, "WEBP")
+    assert web.post("/upload", data=up(b.getvalue(), "a.webp")).get_json()["total"] == 1

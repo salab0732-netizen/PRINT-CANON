@@ -1,14 +1,36 @@
 name: Build and Release
 
+# كل فرع: اختبارات وبناء للتجربة. main فقط: نشر إصدار، وفقط إذا كان رقم VERSION جديدًا.
 on:
   push:
-    branches: [main]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(tr -d '[:space:]' < VERSION)
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION must look like 1.5.0"; exit 1; }
+          echo "tag=v$V" >> "$GITHUB_OUTPUT"
+          git ls-remote --exit-code --tags origin "refs/tags/v$V" > /dev/null && FOUND=0 || FOUND=$?
+          if [ "$GITHUB_REF" != refs/heads/main ]; then P=false
+          elif [ "$FOUND" = 2 ]; then P=true
+          elif [ "$FOUND" = 0 ]; then P=false; echo "::notice::v$V is already published. Change VERSION to release."
+          else echo "::error::could not read tags"; exit 1; fi
+          echo "publish=$P" >> "$GITHUB_OUTPUT"
+
   exe:
     runs-on: windows-latest
     steps:
@@ -16,16 +38,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install flask pywin32 pillow pymupdf segno pystray pyinstaller
+      - run: pip install -r server/requirements.txt pyinstaller pytest
+      - name: Tests
+        run: python -m pytest -q server/tests
       - name: Build WiFiPrint.exe
         working-directory: server
-        run: pyinstaller --onefile --noconsole --name WiFiPrint --collect-all pymupdf --hidden-import win32timezone --hidden-import pystray._win32 app.py
+        run: pyinstaller --onefile --noconsole --name WiFiPrint --collect-all pymupdf --hidden-import win32timezone --hidden-import pystray._win32 --add-data "templates;templates" --add-data "../VERSION;." app.py
+      - name: Check that the exe starts
+        shell: pwsh
+        env:
+          WIFIPRINT_PORT: 8799
+        run: |
+          $p = Start-Process server/dist/WiFiPrint.exe -ArgumentList --console -PassThru
+          $page = curl.exe -s --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8799/
+          taskkill /T /F /PID $p.Id
+          $v = (Get-Content VERSION).Trim()
+          if (-not ("$page".Contains("Print Canon v$v"))) { throw "exe did not serve the page" }
       - uses: actions/upload-artifact@v4
         with:
           name: exe
           path: server/dist/WiFiPrint.exe
 
   apk:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,17 +74,34 @@ jobs:
         with:
           gradle-version: '8.9'
       - name: Build APK
-        working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
-      - run: cp android/app/build/outputs/apk/debug/app-debug.apk PrintCanon.apk
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PUBLISH: ${{ needs.version.outputs.publish }}
+        run: |
+          TYPE=debug
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            export KEYSTORE_FILE="$RUNNER_TEMP/printcanon.p12"
+            printf %s "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            TYPE=release
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::Add the secrets ANDROID_KEYSTORE_B64 and ANDROID_KEYSTORE_PASSWORD first (see README)."
+            exit 1
+          fi
+          (cd android && gradle "assemble${TYPE^}" --no-daemon --stacktrace)
+          cp "android/app/build/outputs/apk/$TYPE/app-$TYPE.apk" PrintCanon.apk
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs PrintCanon.apk
       - uses: actions/upload-artifact@v4
         with:
           name: apk
           path: PrintCanon.apk
 
   release:
-    needs: [exe, apk]
+    needs: [version, exe, apk]
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -57,8 +109,8 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.0
-          name: Print Canon v1.4.0
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: Print Canon ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: |
             out/WiFiPrint.exe

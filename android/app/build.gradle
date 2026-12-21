@@ -2,6 +2,10 @@ plugins {
     id 'com.android.application'
 }
 
+// رقم الإصدار من ملف VERSION في جذر المشروع: 1.5.0 -> 10500
+def appVersion = file('../../VERSION').text.trim()
+def v = appVersion.tokenize('.').collect { it.toInteger() }
+
 android {
     namespace 'com.printcanon.app'
     compileSdk 34
@@ -10,8 +14,29 @@ android {
         applicationId "com.printcanon.app"
         minSdk 23
         targetSdk 34
-        versionCode 4
-        versionName "1.4.0"
+        versionCode v[0] * 10000 + v[1] * 100 + v[2]
+        versionName appVersion
+    }
+    // مفتاح ثابت: بدونه يرفض أندرويد تثبيت التحديث فوق النسخة القديمة
+    signingConfigs {
+        release {
+            if (System.getenv('KEYSTORE_FILE')) {
+                storeFile file(System.getenv('KEYSTORE_FILE'))
+                storeType 'PKCS12'
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias 'printcanon'
+                keyPassword System.getenv('KEYSTORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv('KEYSTORE_FILE')) signingConfig signingConfigs.release
+        }
+    }
+    lint {
+        checkReleaseBuilds false
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
