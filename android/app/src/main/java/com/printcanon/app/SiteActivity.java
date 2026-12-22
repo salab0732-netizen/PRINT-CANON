@@ -265,7 +265,11 @@ public class SiteActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (web != null) {
+            web.stopLoading();
+            web.setWebViewClient(new WebViewClient());
+            web.setDownloadListener(null);
             web.clearCache(true);
+            ((android.view.ViewGroup) web.getParent()).removeView(web);
             web.destroy();
         }
         super.onDestroy();

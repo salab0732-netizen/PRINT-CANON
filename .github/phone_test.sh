@@ -3,5 +3,6 @@ sleep 4
 adb logcat -c
 (cd android && gradle connectedDebugAndroidTest --no-daemon); r=$?
 echo "=== E2E"; adb logcat -d | grep -E " E2E |PrintCanon|AndroidRuntime" | tail -120
+echo "=== CRASH"; adb logcat -b crash -d | tail -60; adb logcat -d | grep -E "ActivityManager.*(crash|died|kill)|lowmemory|F libc|chromium.*(ERROR|FATAL)" | tail -20
 echo "=== PC"; grep -E "PRINT|Traceback|Error" pc.log
 exit $r
