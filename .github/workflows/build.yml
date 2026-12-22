@@ -59,6 +59,8 @@ jobs:
           taskkill /T /F /PID $p.Id
           $v = (Get-Content VERSION).Trim()
           if (-not ("$page".Contains("Print Canon v$v"))) { throw "exe did not serve the page" }
+      - name: Check that the exe updates itself
+        run: python server/tests/try_exe_update.py server/dist/WiFiPrint.exe
       - uses: actions/upload-artifact@v4
         with:
           name: exe

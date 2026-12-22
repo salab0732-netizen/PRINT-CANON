@@ -406,7 +406,7 @@ def _fake_release(monkeypatch, tmp_path, data, digest=None):
     import hashlib
     import urllib.request
 
-    exe = tmp_path / "Wi Fi" / "WiFiPrint.exe"
+    exe = tmp_path / "كانون للطباعة" / "WiFiPrint.exe"
     exe.parent.mkdir()
     exe.write_bytes(b"old")
     monkeypatch.setattr(sys, "frozen", True, raising=False)
@@ -453,17 +453,37 @@ def test_auto_update_switch():
 
 @pytest.mark.skipif(not srv.IS_WINDOWS, reason="يحتاج ويندوز")
 def test_real_replace_on_windows(monkeypatch, tmp_path):
-    import time
+    """يستبدل برنامجًا وهو يعمل، في مجلد اسمه عربي."""
+    import shutil
+    import subprocess
 
     with open(r"C:\Windows\System32\hostname.exe", "rb") as f:
         data = f.read()
     exe = _fake_release(monkeypatch, tmp_path, data)
-    srv.install_update(srv.download_update())
-    end = time.time() + 30
-    while exe.read_bytes() != data and time.time() < end:
-        time.sleep(0.5)
-    assert exe.read_bytes() == data and not os.path.exists(str(exe) + ".new")
-    assert srv.tried_update() == "v9.0.0"
+    shutil.copy(r"C:\Windows\System32\ping.exe", exe)
+    running = subprocess.Popen([str(exe), "127.0.0.1", "-n", "30"], stdout=subprocess.DEVNULL)
+    try:
+        srv.install_update(srv.download_update())
+        assert running.poll() is None and exe.read_bytes() == data
+        assert srv.tried_update() == "v9.0.0"
+    finally:
+        running.kill()
+        running.wait()
+    srv.after_update_cleanup()
+    assert os.listdir(exe.parent) == ["WiFiPrint.exe"]
+
+
+def test_failed_replace_restores_program(monkeypatch, tmp_path):
+    import subprocess
+
+    exe = _fake_release(monkeypatch, tmp_path, b"MZnew")
+
+    def broken(*a, **k):
+        raise OSError("blocked")
+    monkeypatch.setattr(subprocess, "Popen", broken)
+    with pytest.raises(OSError):
+        srv.install_update(srv.download_update())
+    assert exe.read_bytes() == b"old"
 
 
 # ------------------------------------------------ روابط الملفات المباشرة

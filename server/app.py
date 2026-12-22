@@ -916,23 +916,39 @@ def download_update():
 
 
 def install_update(new):
-    """يستبدل الملف الحالي بعد إغلاق هذه النسخة ثم يشغّله. إن تعذّر الاستبدال تعود النسخة الحالية."""
+    """يضع الإصدار الجديد مكان الحالي ويشغّله، ثم تُغلق هذه النسخة. ويندوز يسمح بتغيير اسم برنامج وهو يعمل،
+    فلا حاجة إلى cmd (كان يفتح نوافذ سوداء ويخطئ في أسماء المجلدات العربية)."""
     import subprocess
 
     exe = sys.executable
+    old = exe + ".old"
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(os.path.join(DATA_DIR, TRIED_FILE), "w", encoding="utf-8") as f:
         f.write(_update["tag"])
-    bat = os.path.join(tempfile.gettempdir(), "wifiprint_update.bat")
-    with open(bat, "w", encoding="utf-8", newline="") as f:
-        f.write(
-            "@echo off\r\nchcp 65001 >nul\r\nset n=0\r\n:retry\r\nping 127.0.0.1 -n 2 >nul\r\n"
-            f'move /y "{new}" "{exe}" >nul 2>&1\r\n'
-            "if not errorlevel 1 goto done\r\nset /a n+=1\r\nif %n% lss 40 goto retry\r\n"
-            f':done\r\nstart "" "{exe}"\r\ndel "%~f0"\r\n'
-        )
-    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
-    subprocess.Popen(["cmd", "/c", bat], env=env, close_fds=True, creationflags=0x08000000 | 0x00000008)
+    _remove(old)
+    os.rename(exe, old)
+    try:
+        os.rename(new, exe)
+        env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        subprocess.Popen([exe, "--after-update"], env=env, cwd=os.path.dirname(exe), close_fds=True)
+    except Exception:  # نعيد النسخة الحالية كما كانت
+        if os.path.exists(exe):
+            _remove(new)
+            os.rename(exe, new)
+        os.rename(old, exe)
+        raise
+
+
+def after_update_cleanup():
+    """يحذف النسخة السابقة وبقايا المحدّث القديم."""
+    if getattr(sys, "frozen", False):
+        for path in (sys.executable + ".old", sys.executable + ".new",
+                     os.path.join(tempfile.gettempdir(), "wifiprint_update.bat")):
+            for _ in range(20):
+                _remove(path)
+                if not os.path.exists(path):
+                    break
+                time.sleep(0.5)
 
 
 # ---------------------------------------------------------------- التشغيل في الخلفية (أيقونة بجانب الساعة)
@@ -1002,10 +1018,18 @@ def tray_main():
     import winerror
 
     # نسخة واحدة فقط: لو كان يعمل بالفعل نفتح صفحة الربط ونخرج
-    _mutex = win32event.CreateMutex(None, False, "WiFiPrint_Print_Canon")
-    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-        open_qr_page()
-        return
+    updating = "--after-update" in sys.argv
+    end = time.monotonic() + 60
+    while True:
+        _mutex = win32event.CreateMutex(None, False, "WiFiPrint_Print_Canon")
+        if win32api.GetLastError() != winerror.ERROR_ALREADY_EXISTS:
+            break
+        if not updating or time.monotonic() > end:
+            if not updating:
+                open_qr_page()
+            return
+        win32api.CloseHandle(_mutex)  # بعد التحديث: ننتظر إغلاق النسخة السابقة
+        time.sleep(0.3)
 
     os.makedirs(DATA_DIR, exist_ok=True)
     flag = os.path.join(DATA_DIR, "first_run.flag")
@@ -1022,6 +1046,7 @@ def tray_main():
         threading.Timer(2.0, open_qr_page).start()
     clean_tmp()
     threading.Thread(target=run_server, daemon=True).start()
+    threading.Thread(target=after_update_cleanup, daemon=True).start()
 
     try:
         import pystray
