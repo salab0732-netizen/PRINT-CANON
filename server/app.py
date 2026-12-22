@@ -20,6 +20,7 @@ from urllib.parse import urlencode, urlsplit
 from flask import Flask, jsonify, render_template, render_template_string, request
 
 import pins
+import weblink
 import webpdf
 from layout import MM, Geometry, UserError, crop, parse_options, plan, rotate_box
 
@@ -550,15 +551,22 @@ def clean_tmp():
             pass
 
 
+def store_data(data, ext, name):
+    path = os.path.join(TMP_DIR, uuid.uuid4().hex + ext)
+    with open(path, "wb") as f:
+        f.write(data)
+    return register(path, ext, name)
+
+
 def store_text(text):
     """نص أو رابط من زر «مشاركة»: يتحول إلى PDF، ورابط Pinterest إلى صورته."""
     pin = pins.find_pin(text)
     if pin:
-        data, ext = pins.download(pin)
-        path = os.path.join(TMP_DIR, uuid.uuid4().hex + ext)
-        with open(path, "wb") as f:
-            f.write(data)
-        return register(path, ext, "Pinterest")
+        return store_data(*pins.download(pin), "Pinterest")
+    if webpdf.is_link(text):
+        found = weblink.direct_file(text)
+        if found:
+            return store_data(*found)
     path = os.path.join(TMP_DIR, uuid.uuid4().hex + ".pdf")
     try:
         if webpdf.is_link(text):

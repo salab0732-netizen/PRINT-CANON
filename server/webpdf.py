@@ -70,7 +70,8 @@ def find_browser():
 
 def _run(address, out, extra=()):
     browser = find_browser()
-    fail = UserError("تعذّر تحويل الصفحة إلى PDF", "Conversion en PDF impossible", 502)
+    fail = UserError("تعذّر تحويل الصفحة إلى PDF. نزّل الملف وشاركه، أو احفظ الصفحة PDF من Chrome ثم شاركها",
+                     "Conversion en PDF impossible. Téléchargez le fichier et partagez-le, ou enregistrez la page en PDF dans Chrome", 502)
     with _lock:
         profile = tempfile.mkdtemp(prefix="wifi_print_web_")
         try:

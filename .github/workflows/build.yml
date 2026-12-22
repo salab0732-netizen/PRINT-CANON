@@ -41,7 +41,7 @@ jobs:
       - run: pip install -r server/requirements.txt pyinstaller pytest
       - name: Tests
         run: python -m pytest -q server/tests
-      - name: Pinterest (live, does not block the build)
+      - name: Real websites (live, does not block the build)
         continue-on-error: true
         env:
           LIVE_WEB: 1

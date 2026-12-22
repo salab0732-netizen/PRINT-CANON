@@ -464,3 +464,56 @@ def test_real_replace_on_windows(monkeypatch, tmp_path):
         time.sleep(0.5)
     assert exe.read_bytes() == data and not os.path.exists(str(exe) + ".new")
     assert srv.tried_update() == "v9.0.0"
+
+
+# ------------------------------------------------ روابط الملفات المباشرة
+def _reply(monkeypatch, *replies):
+    import weblink
+
+    left = list(replies)
+
+    def fake(url, limit, want=None):
+        nxt, status, headers, data = left.pop(0)
+        ctype = headers.get("Content-Type", "")
+        return nxt, status, headers, data if nxt is None and want(status, ctype) else b""
+    monkeypatch.setattr(weblink, "request", fake)
+
+
+def test_link_to_pdf_file_is_downloaded(web, monkeypatch):
+    import fitz
+
+    d = fitz.open()
+    d.new_page()
+    d.new_page()
+    _reply(monkeypatch, ("https://example.com/f/a.pdf", 302, {}, b""),
+           (None, 200, {"Content-Type": "application/pdf"}, d.tobytes()))
+    r = web.post("/upload", data={"pin": "1234", "text": "https://example.com/x"}).get_json()
+    assert r["ok"] and r["total"] == 2, r
+
+
+def test_blocked_site_is_explained_quickly(web, monkeypatch):
+    _reply(monkeypatch, (None, 403, {"cf-mitigated": "challenge", "Content-Type": "text/html"}, b"x"))
+    r = web.post("/upload", data={"pin": "1234", "text": "https://example.com/x"}).get_json()
+    assert not r["ok"] and "Chrome" in r["message"]
+
+
+def test_normal_page_goes_to_edge(web, monkeypatch):
+    import weblink
+
+    for h in ({"Content-Type": "text/html"}, {"Content-Type": "image/svg+xml"}):
+        _reply(monkeypatch, (None, 200, h, b"<html>"))
+        assert weblink.direct_file("https://example.com/") is None
+
+
+@pytest.mark.skipif(not os.environ.get("LIVE_WEB"), reason="يحتاج الإنترنت")
+def test_live_exam_site():
+    import weblink
+
+    data, ext, name = weblink.direct_file("https://www.dzexams.pro/data/26006/26006.pdf")
+    print("LIVE", ext, len(data), name)
+    assert ext == ".pdf"
+    try:
+        print("LIVE page", weblink.direct_file("https://www.dzexams.com/ar/2ap/mathematiques/e3"))
+    except UserError as e:
+        print("LIVE blocked", ascii(e.args))
+    assert weblink.direct_file("https://fr.wikipedia.org/wiki/Biskra") is None
