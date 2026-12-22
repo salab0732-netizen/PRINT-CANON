@@ -391,3 +391,76 @@ def test_live_pinterest():
 
     data, ext = pins.download("https://www.pinterest.com/pin/524387950386303800/")
     print("LIVE", ext, len(data), Image.open(io.BytesIO(data)).size)
+
+
+# ------------------------------------------------ التحديث التلقائي
+class _Download(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+def _fake_release(monkeypatch, tmp_path, data, digest=None):
+    import hashlib
+    import urllib.request
+
+    exe = tmp_path / "Wi Fi" / "WiFiPrint.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"old")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _Download(data))
+    monkeypatch.setattr(srv, "_update", {
+        "tag": "v9.0.0", "url": f"https://github.com/{srv.REPO}/releases/download/v9.0.0/WiFiPrint.exe",
+        "digest": digest or "sha256:" + hashlib.sha256(data).hexdigest()})
+    return exe
+
+
+def test_update_refuses_altered_file(monkeypatch, tmp_path):
+    exe = _fake_release(monkeypatch, tmp_path, b"MZ" * 100, "sha256:" + "0" * 64)
+    with pytest.raises(RuntimeError):
+        srv.download_update()
+    assert os.listdir(exe.parent) == ["WiFiPrint.exe"] and exe.read_bytes() == b"old"
+    srv._update["digest"] = None
+    with pytest.raises(RuntimeError):
+        srv.download_update()
+
+
+def test_update_waits_for_printing(web, monkeypatch):
+    import time
+
+    web.get("/")
+    assert not srv.is_idle()
+    monkeypatch.setattr(srv, "_last_request", time.monotonic() - srv.IDLE - 1)
+    monkeypatch.setattr(srv, "_docs", {})
+    assert srv.is_idle()
+    web.get("/id")  # بحث الهاتف عن الكمبيوتر ليس طباعة
+    assert srv.is_idle()
+    monkeypatch.setattr(srv, "_docs", {"a": {"busy": 1}})
+    assert not srv.is_idle()
+
+
+def test_auto_update_switch():
+    os.makedirs(srv.DATA_DIR, exist_ok=True)
+    assert srv.auto_update_on()
+    srv.set_auto_update(False)
+    assert not srv.auto_update_on()
+    srv.set_auto_update(True)
+    assert srv.auto_update_on()
+
+
+@pytest.mark.skipif(not srv.IS_WINDOWS, reason="يحتاج ويندوز")
+def test_real_replace_on_windows(monkeypatch, tmp_path):
+    import time
+
+    with open(r"C:\Windows\System32\hostname.exe", "rb") as f:
+        data = f.read()
+    exe = _fake_release(monkeypatch, tmp_path, data)
+    srv.install_update(srv.download_update())
+    end = time.time() + 30
+    while exe.read_bytes() != data and time.time() < end:
+        time.sleep(0.5)
+    assert exe.read_bytes() == data and not os.path.exists(str(exe) + ".new")
+    assert srv.tried_update() == "v9.0.0"

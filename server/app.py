@@ -3,6 +3,7 @@ WiFi Print Server — طباعة من الهاتف عبر الواي فاي إل
 شغّله على الكمبيوتر، ثم افتح العنوان الظاهر من متصفح الهاتف.
 """
 import base64
+import hashlib
 import io
 import os
 import secrets
@@ -141,6 +142,16 @@ def check_pin():
         if given:  # الحقل الفارغ ليس محاولة تخمين
             _bad_pins[ip] = recent + [now]
     raise UserError("رمز PIN غير صحيح", "Code PIN incorrect", 403)
+
+
+_last_request = time.monotonic()
+
+
+@app.before_request
+def note_activity():
+    global _last_request
+    if request.path not in ("/ping", "/id"):
+        _last_request = time.monotonic()
 
 
 @app.before_request
@@ -804,7 +815,37 @@ def local_ips():
 
 
 # ---------------------------------------------------------------- التحديث التلقائي
-_update = {"tag": None, "url": None}
+_update = {"tag": None, "url": None, "digest": None}
+CHECK_EVERY = 6 * 3600
+IDLE = 10 * 60  # لا تحديث أثناء الطباعة ولا بعدها بقليل
+MANUAL_FLAG, TRIED_FILE = "manual_update.flag", "update_tried.txt"
+
+
+def auto_update_on():
+    return not os.path.exists(os.path.join(DATA_DIR, MANUAL_FLAG))
+
+
+def set_auto_update(on):
+    path = os.path.join(DATA_DIR, MANUAL_FLAG)
+    if on:
+        _remove(path)
+    else:
+        with open(path, "w") as f:
+            f.write("1")
+
+
+def tried_update():
+    try:
+        with open(os.path.join(DATA_DIR, TRIED_FILE), encoding="utf-8") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def is_idle():
+    with _docs_lock:
+        busy = any(d["busy"] for d in _docs.values())
+    return not busy and time.monotonic() - _last_request > IDLE
 
 
 def _ver(tag):
@@ -822,50 +863,64 @@ def fetch_latest():
     )
     with urllib.request.urlopen(req, timeout=10) as r:
         d = json.load(r)
-    url = next((a["browser_download_url"] for a in d.get("assets", []) if a["name"] == "WiFiPrint.exe"), None)
-    return d.get("tag_name", ""), url
+    a = next((a for a in d.get("assets", []) if a["name"] == "WiFiPrint.exe"), {})
+    return d.get("tag_name", ""), a.get("browser_download_url"), a.get("digest")
 
 
 def check_update():
     """يرجع رقم الإصدار الجديد إن وُجد، وإلا None."""
     try:
-        tag, url = fetch_latest()
+        tag, url, digest = fetch_latest()
     except Exception:  # noqa: BLE001
         return None
     if url and _ver(tag) > _ver(APP_VERSION):
-        _update.update(tag=tag, url=url)
+        _update.update(tag=tag, url=url, digest=digest)
         return tag
-    _update.update(tag=None, url=None)
+    _update.update(tag=None, url=None, digest=None)
     return None
 
 
-def apply_update():
-    """يحمّل الإصدار الجديد ويستبدل الملف الحالي ثم يعيد تشغيله (بعد إغلاق هذه النسخة)."""
-    import subprocess
+def download_update():
+    """يحمّل الإصدار الجديد بجانب الملف الحالي، ولا يقبله إلا إذا طابق بصمته في GitHub."""
     import urllib.request
 
-    url = _update["url"]
+    url, digest = _update["url"], _update["digest"] or ""
     if not url or not url.startswith(f"https://github.com/{REPO}/releases/download/"):
         raise RuntimeError("رابط التحديث غير موثوق")
+    if not digest.startswith("sha256:"):
+        raise RuntimeError("لا توجد بصمة للتحقق من الملف")
     if not getattr(sys, "frozen", False):
         raise RuntimeError("التحديث التلقائي للملف التنفيذي فقط")
-    exe = sys.executable
-    new = exe + ".new"
-    req = urllib.request.Request(url, headers={"User-Agent": "WiFiPrint"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(new, "wb") as out:
-        shutil.copyfileobj(r, out)
-    with open(new, "rb") as f:
-        head = f.read(2)
-    if head != b"MZ" or os.path.getsize(new) < 5_000_000:
-        os.remove(new)
-        raise RuntimeError("الملف المحمّل غير صالح")
+    new = sys.executable + ".new"
+    h = hashlib.sha256()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "WiFiPrint"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(new, "wb") as out:
+            while chunk := r.read(1 << 20):
+                h.update(chunk)
+                out.write(chunk)
+        if "sha256:" + h.hexdigest() != digest.lower():
+            raise RuntimeError("الملف المحمّل غير مطابق للأصل")
+    except Exception:
+        _remove(new)
+        raise
+    return new
 
+
+def install_update(new):
+    """يستبدل الملف الحالي بعد إغلاق هذه النسخة ثم يشغّله. إن تعذّر الاستبدال تعود النسخة الحالية."""
+    import subprocess
+
+    exe = sys.executable
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(os.path.join(DATA_DIR, TRIED_FILE), "w", encoding="utf-8") as f:
+        f.write(_update["tag"])
     bat = os.path.join(tempfile.gettempdir(), "wifiprint_update.bat")
-    with open(bat, "w", encoding="utf-8") as f:
+    with open(bat, "w", encoding="utf-8", newline="") as f:
         f.write(
             "@echo off\r\nchcp 65001 >nul\r\nset n=0\r\n:retry\r\nping 127.0.0.1 -n 2 >nul\r\n"
             f'move /y "{new}" "{exe}" >nul 2>&1\r\n'
-            "if not errorlevel 1 goto done\r\nset /a n+=1\r\nif %n% lss 40 goto retry\r\nexit /b\r\n"
+            "if not errorlevel 1 goto done\r\nset /a n+=1\r\nif %n% lss 40 goto retry\r\n"
             f':done\r\nstart "" "{exe}"\r\ndel "%~f0"\r\n'
         )
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
@@ -989,7 +1044,7 @@ def tray_main():
             def work():
                 notify(icon, "جارٍ تحميل التحديث… سيُعاد تشغيل البرنامج تلقائيًا.")
                 try:
-                    apply_update()
+                    install_update(download_update())
                 except Exception as e:  # noqa: BLE001
                     notify(icon, f"تعذّر التحديث: {e}")
                     return
@@ -1001,6 +1056,8 @@ def tray_main():
             pystray.MenuItem(lambda item: f"⬆️ تحديث — Mettre à jour : {_update['tag']}", do_update,
                              visible=lambda item: bool(_update["tag"])),
             pystray.MenuItem("التحقق من التحديثات — Mises à jour", manual_check),
+            pystray.MenuItem("تحديث تلقائي — Mise à jour automatique", lambda i, it: set_auto_update(not auto_update_on()),
+                             checked=lambda item: auto_update_on()),
             pystray.MenuItem("التشغيل مع ويندوز — Démarrer avec Windows", toggle_auto, checked=lambda item: autostart_value() is not None),
             pystray.MenuItem("مجلد الإعدادات (PIN) — Paramètres", open_settings),
             pystray.MenuItem("خروج — Quitter", quit_app),
@@ -1009,11 +1066,26 @@ def tray_main():
 
         def auto_check(ic):
             time.sleep(8)
+            told = None
             while True:
                 tag = check_update()
-                if tag:
+                # محاولة تلقائية واحدة لكل إصدار: إن فشل الاستبدال يبقى التحديث اليدوي
+                if tag and auto_update_on() and tried_update() != tag:
+                    try:
+                        new = download_update()
+                        while not is_idle():
+                            time.sleep(30)
+                        if auto_update_on():
+                            install_update(new)
+                            ic.stop()
+                            return
+                        _remove(new)
+                    except Exception:  # noqa: BLE001 — انقطاع مؤقت: نعيد المحاولة في الفحص التالي
+                        pass
+                elif tag and told != tag:
+                    told = tag
                     notify(ic, f"يتوفر إصدار جديد {tag}. اضغط الأيقونة بزر الفأرة الأيمن ← تحديث.")
-                time.sleep(24 * 3600)
+                time.sleep(CHECK_EVERY)
 
         def setup(ic):
             ic.visible = True
@@ -1021,6 +1093,9 @@ def tray_main():
             if new_pin:
                 notify(ic, "أُنشئ رمز PIN لحماية الطابعة. امسح رمز QR من الهاتف مرة أخرى.\n"
                            "Code PIN créé : scannez à nouveau le QR.")
+            elif tried_update() == "v" + APP_VERSION:
+                _remove(os.path.join(DATA_DIR, TRIED_FILE))
+                notify(ic, f"تم التحديث إلى {APP_VERSION} — Mis à jour")
             elif first:
                 notify(ic, "البرنامج يعمل في الخلفية. اضغط الأيقونة لربط الهاتف.\n"
                            "Le programme tourne en arrière-plan.")
