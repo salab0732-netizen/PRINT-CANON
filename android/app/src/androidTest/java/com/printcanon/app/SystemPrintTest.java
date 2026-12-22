@@ -114,6 +114,21 @@ public class SystemPrintTest {
         }
     }
 
+    /** «معاينة» تأخذ الملف المفتوح في عارض الموقع كاملًا، لا صورة الصفحة. */
+    @Test
+    public void previewTakesDocumentFromViewer() throws Exception {
+        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        SiteActivity.file = null;
+        c.startActivity(new Intent(c, SiteActivity.class).putExtra("url", PC + "/exam-viewer").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        find(By.textContains("READY"), 90000);
+        find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 5000).click();
+        for (int i = 0; i < 60 && SiteActivity.file == null; i++) Thread.sleep(500);
+        assertNotNull(SiteActivity.file);
+        String pdf = new String(SiteActivity.file, "ISO-8859-1");
+        Log.i("E2E", "VIEWER " + SiteActivity.fileName + " " + SiteActivity.file.length + " count4=" + pdf.contains("/Count 4"));
+        assertTrue(pdf.contains("/Count 4"));
+    }
+
     /** مشاركة رابط موقع يرفض البرامج: يفتح المتصفح الداخلي، ثم تظهر المعاينة في صفحة الطباعة دون أي ضغط. */
     @Test
     public void sharedLinkShowsPreviewByItself() throws Exception {

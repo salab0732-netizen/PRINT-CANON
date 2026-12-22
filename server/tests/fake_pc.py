@@ -53,6 +53,20 @@ def viewer():
     return "viewer"
 
 
+@srv.app.get("/exam-viewer")
+def exam_viewer():
+    """مثل DzExams: عارض PDF.js لا يظهر رابط الملف، والنموذج يتبدل دون تغيير الرابط."""
+    return """<title>Modele 18</title><h1>Exam</h1><iframe src="/pv" style="width:300px;height:400px"></iframe>"""
+
+
+@srv.app.get("/pv")
+def pv():
+    return """<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script><script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    window.PDFViewerApplication={pdfDocument:null};
+    pdfjsLib.getDocument('/files/four').promise.then(d=>{PDFViewerApplication.pdfDocument=d;document.body.append('READY')})</script>"""
+
+
 @srv.app.get("/exam-download")
 def exam_download():
     return '<a href="/files/b.pdf" style="font-size:60px">DOWNLOAD</a>'
@@ -63,7 +77,8 @@ def files(name):
     import fitz
 
     d = fitz.open()
-    d.new_page()
+    for _ in range(4 if name == "four" else 1):
+        d.new_page()
     return srv.app.response_class(d.tobytes(), mimetype="application/pdf",
                                   headers={"Content-Disposition": "attachment"})
 

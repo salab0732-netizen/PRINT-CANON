@@ -45,6 +45,16 @@ public class SiteActivity extends Activity {
             + "['file','url','src','pdf'].forEach(function(k){var v=u.searchParams.get(k);if(v&&/\\.pdf($|[?#])/i.test(v))s.push(new URL(v,u).href)});"
             + "if(/\\.pdf$/i.test(u.pathname))s.push(u.href)}catch(x){}});return s[0]||''})()";
 
+    /** عارض PDF.js المفتوح في الصفحة: نأخذ الملف الذي يعرضه للمستخدم الآن. */
+    private static final String VIEWER = "(function(){var seen='';function look(w){var a;try{a=w.PDFViewerApplication}catch(e){return null}"
+            + "if(a){if(a.pdfDocument)return a.pdfDocument;seen='wait'}"
+            + "var f;try{f=w.document.querySelectorAll('iframe')}catch(e){return null}"
+            + "for(var i=0;i<f.length;i++){if(f[i].offsetHeight<100)continue;var d=look(f[i].contentWindow);if(d)return d}return null}"
+            + "var d=look(window);if(!d)return seen;"
+            + "d.getData().then(function(b){var r=new FileReader();r.onload=function(){"
+            + "PrintCanonSite.file('KEY',document.title,r.result.split(',')[1]||'')};r.readAsDataURL(new Blob([b]))})"
+            + ".catch(function(){PrintCanonSite.file('KEY','','')});return 'ok'})()";
+
     private WebView web;
     private String wanted; // رمز مؤقت لملف blob طلبه المستخدم
     private volatile boolean busy = false;
@@ -127,10 +137,28 @@ public class SiteActivity extends Activity {
             return true;
         }
         if (item.getItemId() != 1 || busy) return true;
-        web.evaluateJavascript(FIND, r -> {
-            String u = text(r);
-            if (isWeb(u)) fetch(u, URLUtil.guessFileName(u, null, "application/pdf"));
-            else printPage();
+        // الملف المفتوح الآن في العارض أولًا: المستخدم قد ينتقل بين النماذج دون أن يتغير رابط الصفحة
+        final String key = UUID.randomUUID().toString();
+        web.evaluateJavascript(VIEWER.replace("KEY", key), r -> {
+            String state = text(r);
+            if ("ok".equals(state)) {
+                busy = true;
+                wanted = key;
+                setTitle(t("جارٍ تجهيز المعاينة…", "Préparation de l'aperçu…"));
+                web.postDelayed(() -> {
+                    if (!key.equals(wanted)) return;
+                    wanted = null;
+                    done(null, "");
+                }, 60000);
+            } else if ("wait".equals(state)) {
+                Toast.makeText(this, t("الملف ما زال يُحمَّل، أعد المحاولة بعد لحظات", "Le document se charge encore, réessayez dans un instant"), Toast.LENGTH_LONG).show();
+            } else {
+                web.evaluateJavascript(FIND, x -> {
+                    String u = text(x);
+                    if (isWeb(u)) fetch(u, URLUtil.guessFileName(u, null, "application/pdf"));
+                    else noFile();
+                });
+            }
         });
         return true;
     }
@@ -141,6 +169,17 @@ public class SiteActivity extends Activity {
         } catch (Exception e) {
             return "";
         }
+    }
+
+    /** لا نطبع صفحة الموقع بدل الملف دون أن يعلم المستخدم. */
+    private void noFile() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(t("لم أجد ملفًا في الصفحة", "Aucun document trouvé"))
+                .setMessage(t("إن كان الملف ظاهرًا، فاضغط زر التنزيل في الموقع أو في العارض (») لتظهر معاينته.\n\nأو اطبع صفحة الموقع كما هي.",
+                        "Si le document est affiché, utilisez le bouton de téléchargement du site ou du lecteur (») pour l'aperçu.\n\nOu imprimez la page du site telle quelle."))
+                .setPositiveButton(t("طباعة الصفحة", "Imprimer la page"), (d, w) -> printPage())
+                .setNegativeButton(t("إلغاء", "Annuler"), null)
+                .show();
     }
 
     /** لا يوجد ملف في الصفحة: نافذة طباعة أندرويد للصفحة نفسها، وفيها المعاينة والطابعات. */
