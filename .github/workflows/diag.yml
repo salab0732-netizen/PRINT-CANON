@@ -1,0 +1,25 @@
+name: diag
+on:
+  push:
+    branches: [diag/key]
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    steps:
+      - shell: python
+        env:
+          B: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          P: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          import os,re,base64,subprocess
+          b,p=os.environ["B"],os.environ["P"]
+          print("B len",len(b),"looks_b64",bool(re.fullmatch(r"[A-Za-z0-9+/]+=*",b)),"starts_MII",b.startswith("MII"),"spaces",len(re.findall(r"\s",b)),"other_chars",len(re.findall(r"[^A-Za-z0-9+/=\s]",b)),"is_command","Get-Content" in b,"same_as_P",b==p)
+          print("P len",len(p),"urlsafe",bool(re.fullmatch(r"[\w-]+",p)),"spaces",len(re.findall(r"\s",p)),"is_command","Get-Content" in p,"starts_MII",p.startswith("MII"))
+          c=re.sub(r"[^A-Za-z0-9+/=]","",b)
+          try:
+              open("/tmp/k.p12","wb").write(base64.b64decode(c+"="*(-len(c)%4)))
+              r=subprocess.run(["openssl","pkcs12","-in","/tmp/k.p12","-noout","-passin","env:P"],capture_output=True)
+              print("opens_after_cleaning",r.returncode==0)
+          except Exception as e: print("decode fails",type(e).__name__)
+          finally:
+              if os.path.exists("/tmp/k.p12"): os.remove("/tmp/k.p12")
