@@ -318,3 +318,16 @@ def test_webp_image(web):
     b = io.BytesIO()
     Image.new("RGB", (90, 60), "red").save(b, "WEBP")
     assert web.post("/upload", data=up(b.getvalue(), "a.webp")).get_json()["total"] == 1
+
+
+# ------------------------------------------------ عدة أجهزة وطابعات
+def test_pc_id_is_kept_and_in_qr(web, monkeypatch):
+    first = web.get("/id").get_json()
+    assert len(first["id"]) == 12 and first["name"]
+    monkeypatch.setattr(srv, "_pc_id", "")  # كأن البرنامج أُعيد تشغيله
+    assert web.get("/id").get_json() == first
+    assert first["id"] in web.get("/").get_data(as_text=True)
+
+
+def test_id_does_not_reveal_pin(web):
+    assert "1234" not in web.get("/id").get_data(as_text=True)

@@ -25,6 +25,7 @@
   .grid{display:grid;grid-template-columns:1fr 1fr;gap:2px 14px}
   .fld{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:46px}
   .fld select{min-width:0;max-width:62%}
+  #printer{flex:1}#rename{flex:none}
   .wide{grid-column:1/-1}
   .seg{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:8px}
   .seg button,.btn{font:inherit;padding:10px 6px;border:1px solid #adadad;border-radius:4px;background:#fff;cursor:pointer;color:inherit}
@@ -71,7 +72,8 @@
   <label class="pick" id="pick" for="file"></label>
   {% if need_pin %}<div class="fld" id="pinBox"><label for="pin" data-t="pin"></label><input type="text" id="pin" name="pin" inputmode="numeric" maxlength="40"></div>{% endif %}
   <div class="fld"><label for="printer" data-t="printer"></label>
-   <select name="printer" id="printer" dir="ltr">{% for p in printers %}<option value="{{ p }}" {{ 'selected' if p == default else '' }}>{{ p }}</option>{% endfor %}</select></div>
+   <select name="printer" id="printer" dir="ltr">{% for p in printers %}<option value="{{ p }}" {{ 'selected' if p == default else '' }}>{{ p }}</option>{% endfor %}</select><button type="button" class="btn" id="rename" data-tl="rename" aria-expanded="false">✎</button></div>
+  <div class="fld" id="nameBox" hidden><label for="nick" data-t="rename"></label><input type="text" id="nick" maxlength="40"></div>
   <div class="fld"><label for="copies" data-t="copies"></label><input type="number" id="copies" name="copies" value="1" min="1" max="99"></div>
   <div class="grid">
    <label class="opt" id="grayBox"><input type="checkbox" name="gray"><span data-t="gray"></span></label>
@@ -166,7 +168,7 @@
 </form>
 <script>
 const T={
-ar:{title:'طباعة',pick:'اضغط لاختيار ملف أو أكثر (PDF / صور / Word / نص)',files:'ملفات',pin:'رمز PIN',printer:'الطابعة:',copies:'النسخ:',gray:'طباعة بالأبيض والأسود',toner:'توفير الحبر',
+ar:{title:'طباعة',pick:'اضغط لاختيار ملف أو أكثر (PDF / صور / Word / نص)',files:'ملفات',pin:'رمز PIN',printer:'الطابعة:',rename:'اسم الطابعة:',copies:'النسخ:',gray:'طباعة بالأبيض والأسود',toner:'توفير الحبر',
  previewOf:'معاينة الملف:',noPreview:'اختر ملفًا لتظهر المعاينة',pagesTitle:'الصفحات المطلوبة',all:'الكل',current:'الصفحة الحالية',pages:'صفحات',more:'خيارات أخرى',parity:'أي الصفحات:',parAll:'كل الصفحات',parOdd:'الفردية فقط',parEven:'الزوجية فقط',reverse:'ترتيب عكسي',
  sizing:'المقاس وتنظيم الصفحات',mSize:'المقاس',mPoster:'ملصق',mMultiple:'متعدد',mBooklet:'كتيّب',fit:'ملاءمة',actual:'الحجم الفعلي',shrink:'تصغير الصفحات الكبيرة',fill:'ملء الورقة (قص)',custom:'مقياس مخصص:',
  posterScale:'مقياس الملصق (%):',overlap:'التداخل (مم):',nup:'صفحات في الورقة:',border:'طباعة إطار الصفحات',side:'الأوجه:',sBoth:'الوجهان',sFront:'الوجه الأمامي فقط',sBack:'الوجه الخلفي فقط',
@@ -174,7 +176,7 @@ ar:{title:'طباعة',pick:'اضغط لاختيار ملف أو أكثر (PDF /
  orient:'الاتجاه',oAuto:'تلقائي',oPort:'عمودي',oLand:'أفقي',comments:'التعليقات والنماذج',cAll:'المستند والتعليقات',cDoc:'المستند فقط',props:'خصائص وخيارات متقدمة',paper:'حجم الورق:',tray:'درج الورق:',deflt:'الافتراضي',auto:'تلقائي',
  duplex:'الوجهان:',d0:'وجه واحد',d1:'وجهان — الحافة الطويلة',d2:'وجهان — الحافة القصيرة',quality:'الجودة:',qN:'عادية',qH:'عالية',qD:'مسودة',margin:'هوامش إضافية (مم):',collate:'تجميع النسخ (1،2،3 ثم 1،2،3)',print:'طباعة',cancel:'إلغاء',
  dims:(d,p,s)=>`المستند: \u2066${d}\u2069 مم — الورق: \u2066${p}\u2069 مم — \u2066${s}%\u2069`,count:(a,b,p)=>`الورقة ${a} من ${b}`+(p?` (صفحة ${p})`:' (فارغة)'),sending:'جارٍ الإرسال',loading:'جارٍ تحميل الملف…',choose:'اختر ملفًا أولًا',net:'تعذّر الاتصال بالكمبيوتر',needPin:'أدخل رمز PIN الظاهر على الكمبيوتر',needPages:'اكتب أرقام الصفحات، مثل 1-3,5',big:'الملف أكبر من {{ max_mb }} MB'},
-fr:{title:'Imprimer',pick:'Choisir un ou plusieurs fichiers (PDF / images / Word / texte)',files:'fichiers',pin:'Code PIN',printer:'Imprimante :',copies:'Copies :',gray:'Imprimer en nuances de gris (noir et blanc)',toner:"Économiser de l'encre/du toner",
+fr:{title:'Imprimer',pick:'Choisir un ou plusieurs fichiers (PDF / images / Word / texte)',files:'fichiers',pin:'Code PIN',printer:'Imprimante :',rename:"Nom de l'imprimante :",copies:'Copies :',gray:'Imprimer en nuances de gris (noir et blanc)',toner:"Économiser de l'encre/du toner",
  previewOf:'Aperçu de :',noPreview:"Choisissez un fichier pour afficher l'aperçu",pagesTitle:'Pages à imprimer',all:'Tout',current:'Actuelle',pages:'Pages',more:'Autres options',parity:'Sous-ensemble :',parAll:'Toutes les pages',parOdd:'Impaires seulement',parEven:'Paires seulement',reverse:'Ordre inverse',
  sizing:'Dimensionnement et gestion des pages',mSize:'Taille',mPoster:'Affiche',mMultiple:'Multiple',mBooklet:'Livret',fit:'Ajuster',actual:'Taille réelle',shrink:'Réduire les pages hors format',fill:'Remplir la feuille (rogner)',custom:'Échelle personnalisée :',
  posterScale:"Échelle de l'affiche (%) :",overlap:'Chevauchement (mm) :',nup:'Pages par feuille :',border:'Imprimer le cadre des pages',side:'Faces :',sBoth:'Recto et verso',sFront:'Recto seulement',sBack:'Verso seulement',
@@ -182,11 +184,24 @@ fr:{title:'Imprimer',pick:'Choisir un ou plusieurs fichiers (PDF / images / Word
  orient:'Orientation',oAuto:'Auto.',oPort:'Portrait',oLand:'Paysage',comments:'Commentaires et formulaires',cAll:'Document et annotations',cDoc:'Document',props:'Propriétés et options avancées',paper:'Format du papier :',tray:'Source de papier :',deflt:'Par défaut',auto:'Automatique',
  duplex:'Recto verso :',d0:'Recto seul',d1:'Recto verso — bord long',d2:'Recto verso — bord court',quality:'Qualité :',qN:'Normale',qH:'Élevée',qD:'Brouillon',margin:'Marges supplémentaires (mm) :',collate:'Copies assemblées (1,2,3 puis 1,2,3)',print:'Imprimer',cancel:'Annuler',
  dims:(d,p,s)=>`Document : ${d} mm — Papier : ${p} mm — ${s} %`,count:(a,b,p)=>`Feuille ${a} sur ${b}`+(p?` (page ${p})`:' (vide)'),sending:'Envoi',loading:'Chargement du fichier…',choose:"Choisissez d'abord un fichier",net:"Impossible de joindre l'ordinateur",needPin:"Saisissez le code PIN affiché sur l'ordinateur",needPages:'Saisissez les pages, par ex. 1-3,5',big:'Fichier supérieur à {{ max_mb }} Mo'}};
-const $=id=>document.getElementById(id),f=$('f'),KEY='printcanon2',MAX={{ max_mb }}*1048576;
-let L='ar',mode='size',docs=[],cur=null,info=null,capsData={},printing=false,seq=0,timer=0;
+const $=id=>document.getElementById(id),f=$('f'),PC={{ pc_id|tojson }},KEY='printcanon3:'+PC,MAX={{ max_mb }}*1048576;
+let L='ar',mode='size',docs=[],cur=null,info=null,capsData={},printing=false,switching=0,seq=0,timer=0;
 const t=k=>T[L][k];
-const store={get(){try{return JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){return{}}},set(o){try{localStorage.setItem(KEY,JSON.stringify(o))}catch(e){}}};
-const saved=n=>!['pages','copies','range'].includes(n);
+// الإعدادات: {lang, pin, printer, printers:{اسم الطابعة:{label, set}}}. في التطبيق تُحفظ حسب معرّف الكمبيوتر فلا تضيع إن تغيّر عنوانه
+const APP=window.PrintCanonApp;
+const store={
+  get(){
+    try{
+      const s=APP?APP.load(PC):localStorage.getItem(KEY);
+      if(s)return{printers:{},...JSON.parse(s)};
+      const old=JSON.parse(localStorage.getItem('printcanon2')||'null'); // إعدادات 1.5
+      if(old)return{lang:old.lang,pin:old.pin,printer:old.printer,printers:old.printer?{[old.printer]:{set:old}}:{}};
+    }catch(e){}
+    return{printers:{}};
+  },
+  set(o){try{const s=JSON.stringify(o);if(APP)APP.save(PC,s);else localStorage.setItem(KEY,s)}catch(e){}}
+};
+const saved=n=>!['pages','copies','range','printer','pin'].includes(n);
 
 function setLang(l){
   L=l;document.documentElement.lang=l;document.documentElement.dir=l==='ar'?'rtl':'ltr';
@@ -202,15 +217,40 @@ function setMode(m){
   document.querySelectorAll('[data-for]').forEach(e=>e.hidden=!e.dataset.for.split(' ').includes(mode));
   $('orientBox').hidden=mode==='booklet';
 }
-function save(){
-  const o={lang:L,mode};
+function collect(){
+  const o={mode};
   for(const el of f.elements){
     if(!el.name||!saved(el.name))continue;
     if(el.type==='checkbox')o[el.name]=el.checked;
     else if(el.type!=='radio')o[el.name]=el.value;
     else if(el.checked)o[el.name]=el.value;
   }
+  return o;
+}
+function save(){
+  const o=store.get(),p=f.printer.value;
+  o.lang=L;o.printer=p;
+  if(f.pin&&!APP)o.pin=f.pin.value;
+  if(p&&!switching)o.printers[p]={...o.printers[p],set:collect()};
   store.set(o);
+}
+// أسماء الطابعات كما سمّاها المستخدم، ونسخة منها لقائمة «طابعاتي» في التطبيق
+function names(){
+  const o=store.get(),list=[];
+  for(const x of f.printer.options){const l=(o.printers[x.value]||{}).label||'';x.textContent=l||x.value;list.push({name:x.value,label:l})}
+  if(APP)try{APP.printers(PC,JSON.stringify(list))}catch(e){}
+}
+// لكل طابعة إعداداتها. المعاينة والطباعة موقوفتان حتى يكتمل التبديل
+async function usePrinter(name){
+  if(name&&[...f.printer.options].some(x=>x.value===name))f.printer.value=name;
+  const p=f.printer.value,my=++switching;seq++;clearTimeout(timer);lock();
+  const o=store.get(),mine=o.printers[p]||{},set={...DEFAULTS,...mine.set};
+  $('nick').value=mine.label||'';$('nick').placeholder=p;
+  restore(set);setMode(set.mode||'size');
+  await loadCaps(set);
+  if(my!==switching)return; // اختيرت طابعة أخرى أثناء الانتظار
+  switching=0;info=null;$('paper').classList.remove('busy');showInfo();save();lock();
+  if(cur)preview(0);
 }
 function restore(o){
   for(const el of f.elements){
@@ -226,10 +266,12 @@ function fill(sel,items,o){
   sel.length=1;(items||[]).forEach(i=>sel.add(new Option(i.name,i.id)));
   if([...sel.options].some(x=>x.value===o))sel.value=o;else sel.value='0';
 }
-async function loadCaps(){
-  const o=store.get();
+async function loadCaps(o){
+  const p=f.printer.value;
   try{
-    capsData=await(await fetch('/caps?printer='+encodeURIComponent(f.printer.value))).json();
+    const c=await(await fetch('/caps?printer='+encodeURIComponent(p))).json();
+    if(p!==f.printer.value)return;
+    capsData=c;
     fill($('paperSel'),capsData.papers,o.paper);fill($('tray'),capsData.bins,o.tray);
     $('duplexBox').hidden=!capsData.duplex;if(!capsData.duplex)$('duplex').value='0';
     $('trayBox').hidden=!(capsData.bins&&capsData.bins.length);
@@ -288,7 +330,7 @@ async function withDoc(d,url,make){
   catch(e){if(e.code!==410)throw e;d.token=null;await ensure(d);return post(url,make())}
 }
 async function preview(sheet){
-  if(!cur)return;
+  if(!cur||switching)return;
   const my=++seq,d=cur;$('paper').classList.add('busy');lock();
   try{
     if(f.range.value==='pages'&&!$('pages').value.trim())throw new Fail(t('needPages'),400);
@@ -300,7 +342,7 @@ async function preview(sheet){
   $('paper').classList.remove('busy');showInfo();lock();
 }
 // لا تُتاح الطباعة إلا بعد ظهور معاينة مطابقة للخيارات الحالية
-function lock(wait){$('go').disabled=wait||printing||!info||$('paper').classList.contains('busy')}
+function lock(wait){$('go').disabled=wait||printing||!!switching||!info||$('paper').classList.contains('busy')}
 function later(sheet,ms){lock(true);clearTimeout(timer);timer=setTimeout(()=>preview(sheet),ms)}
 function setFiles(list){
   docs=list.map(x=>x instanceof File?{file:x,name:x.name}:x);cur=docs[0]||null;info=null;seq++;
@@ -319,20 +361,23 @@ document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{setMode(b.dat
 $('pages').oninput=()=>{f.querySelector('[name=range][value=pages]').checked=true};
 $('percent').oninput=()=>{f.querySelector('[name=scale][value=custom]').checked=true};
 f.addEventListener('input',e=>{
-  if(!e.target.name&&e.target.id!=='pages')return;
+  if(!e.target.name&&e.target.id!=='pages'||e.target.name==='printer')return;
   save();
-  if(['copies','collate','printer','duplex','tray'].includes(e.target.name))return;
+  if(['copies','collate','duplex','tray'].includes(e.target.name))return;
   if(e.target.name==='range'&&e.target.value==='current')return;
   if(e.target.value==='pages'&&!$('pages').value.trim()){$('pages').focus();return}
   later(0,e.target.type==='text'||e.target.type==='number'?600:50);
 });
-$('printer').onchange=async()=>{await loadCaps();save();preview(0)};
+$('printer').onchange=()=>usePrinter();
+$('rename').onclick=()=>{const b=$('nameBox');b.hidden=!b.hidden;$('rename').setAttribute('aria-expanded',!b.hidden);if(!b.hidden)$('nick').focus()};
+$('nick').oninput=()=>{const o=store.get(),p=f.printer.value;o.printers[p]={...o.printers[p],label:$('nick').value.trim()};store.set(o);names()};
+$('nick').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('nick').blur()}}; // لا يطبع
 $('cancel').onclick=()=>{clearTimeout(timer);setFiles([])};
 f.onsubmit=async e=>{
-  e.preventDefault();if(printing)return;
+  e.preventDefault();if(printing||switching)return;
   if(!docs.length){show(t('choose'),false);return}
   if(f.range.value==='pages'&&!$('pages').value.trim()){show(t('needPages'),false);$('pages').focus();return}
-  save();printing=true;$('go').disabled=$('cancel').disabled=true;
+  save();printing=true;f.printer.disabled=$('go').disabled=$('cancel').disabled=true;
   const list=f.range.value==='current'?[cur]:docs.slice(),out=[];let ok=true;
   for(let i=0;i<list.length;i++){
     $('go').textContent=t('sending')+' '+(i+1)+'/'+list.length+'…';
@@ -340,9 +385,10 @@ f.onsubmit=async e=>{
     try{const j=await withDoc(d,'/print',()=>options(d,false));out.push((list.length>1?d.name+': ':'')+j.message)}
     catch(x){ok=false;out.push((list.length>1?d.name+': ':'')+x.message)}
   }
-  show(out.join('\n'),ok);printing=false;$('cancel').disabled=false;lock();$('go').textContent=t('print');
+  show(out.join('\n'),ok);printing=false;f.printer.disabled=$('cancel').disabled=false;lock();$('go').textContent=t('print');
 };
-// يستدعيهما تطبيق أندرويد: رمز PIN المحفوظ، والملفات القادمة من زر «مشاركة»
+// يستدعيها تطبيق أندرويد: الطابعة المختارة، رمز PIN المحفوظ، والملفات القادمة من زر «مشاركة»
+window.printCanonPrinter=name=>{if(!printing)usePrinter(name)};
 window.printCanonPin=p=>{if(f.pin&&p){f.pin.value=p;save();if(cur&&!info)preview(0)}};
 window.printCanonText=(text,name)=>setFiles([{text,name:name||text.trim().split('\n')[0].slice(0,60)}]);
 window.printCanonShared=async items=>{
@@ -353,10 +399,9 @@ window.printCanonShared=async items=>{
     setFiles(list);
   }catch(e){show(t('net'),false)}
 };
-const o=store.get();
-restore(o);setMode(o.mode||'size');
-lock();
+const DEFAULTS=collect(),o=store.get();
+if(f.pin&&o.pin)f.pin.value=o.pin;
 setLang(o.lang||((navigator.language||'').startsWith('fr')?'fr':'ar'));
-loadCaps();
+names();usePrinter(o.printer);
 </script>
 </body></html>

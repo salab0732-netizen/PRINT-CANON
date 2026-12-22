@@ -90,6 +90,34 @@ def ensure_pin():
     return True
 
 
+_pc_id = ""
+
+
+def pc_id():
+    """معرّف ثابت لهذا الكمبيوتر: عنوانا المكتب والمنزل قد يتطابقان، فيميّز التطبيق بينهما بهذا المعرّف."""
+    global _pc_id
+    with _pin_lock:
+        if _pc_id:
+            return _pc_id
+        path = os.path.join(DATA_DIR, "id.txt")
+        try:
+            with open(path, encoding="utf-8") as f:
+                saved = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            saved = ""
+        if len(saved) == 12 and all(c in "0123456789abcdef" for c in saved):
+            _pc_id = saved
+            return _pc_id
+        _pc_id = secrets.token_hex(6)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(_pc_id)
+        except OSError:
+            pass
+        return _pc_id
+
+
 def read_pin():
     pin = _pin_file() or _memory_pin
     return "" if pin.lower() in PIN_OFF else pin
@@ -617,7 +645,7 @@ class open_doc:
 def index():
     printers, default = list_printers()
     return render_template("index.html", printers=printers, default=default,
-                           need_pin=bool(read_pin()), version=APP_VERSION, max_mb=MAX_MB)
+                           need_pin=bool(read_pin()), version=APP_VERSION, max_mb=MAX_MB, pc_id=pc_id())
 
 
 @app.get("/caps")
@@ -696,12 +724,12 @@ QR_PAGE = """<!doctype html>
  <div class="qr">{{ svg|safe }}</div>
  <ol>
   <li>افتح تطبيق <b>Print Canon</b> على الهاتف.</li>
-  <li>اضغط القائمة ⋮ ← «تغيير عنوان الكمبيوتر» ← «مسح QR».</li>
+  <li>اضغط القائمة ⋮ ← «إضافة كمبيوتر (مسح QR)».</li>
   <li>وجّه الكاميرا إلى الرمز من مسافة 20–30 سم، وقلّل إضاءة الانعكاس على الشاشة.</li>
  </ol>
  <ol dir="ltr" style="text-align:left;padding:0 0 0 22px">
   <li>Ouvrez l'application <b>Print Canon</b> sur le téléphone.</li>
-  <li>Menu ⋮ → « Changer l'adresse du PC » → « Scanner le QR ».</li>
+  <li>Menu ⋮ → « Ajouter un PC (scanner le QR) ».</li>
   <li>Visez le code à 20–30 cm de l'écran.</li>
  </ol>
  <p>العناوين: {% for h in hosts %}<code>{{h}}:{{port}}</code> {% endfor %}</p>
@@ -725,6 +753,11 @@ def ping():
     return "ok"
 
 
+@app.get("/id")
+def identity():
+    return jsonify(id=pc_id(), name=socket.gethostname())
+
+
 @app.get("/qr")
 def qr_page():
     # فحص Host يمنع موقعًا خارجيًا من قراءة الرمز عبر تحويل اسم نطاقه إلى 127.0.0.1
@@ -736,7 +769,7 @@ def qr_page():
     all_hosts = lan_first(local_ips())
     lan = [h for h in all_hosts if h.startswith(("192.168.", "10.", "172."))]
     hosts = (lan or all_hosts)[:2]  # عناوين قليلة = رمز أبسط وأسهل في المسح
-    params = {"h": ",".join(hosts), "p": PORT}
+    params = {"h": ",".join(hosts), "p": PORT, "i": pc_id(), "n": socket.gethostname()[:30]}
     if read_pin():
         params["pin"] = read_pin()
     payload = "printcanon://c?" + urlencode(params, safe=",")

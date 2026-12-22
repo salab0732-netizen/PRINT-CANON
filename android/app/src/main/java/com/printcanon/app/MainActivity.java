@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -21,6 +22,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
@@ -35,7 +37,9 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
@@ -49,17 +53,22 @@ public class MainActivity extends Activity {
     private boolean launchedByShare = false;
     private String pendingText; // نص أو رابط مشترك
     private String pendingTitle;
+    private String sharedText; // سُلّم للصفحة، ويُعاد تسليمه عند تبديل الكمبيوتر
     /** ملفات «مشاركة» التي سُلّمت لصفحة الطباعة، وتقرؤها الصفحة من SHARED_PATH. */
     private final ArrayList<Uri> pageShares = new ArrayList<>();
     private static final String SHARED_PATH = "/__shared/";
     private boolean pageFailed = false;
 
+    private Computers pcs; // يُستعمل من الواجهة فقط
+    private Computers.Pc current;
+    private volatile String base = ""; // عنوان الكمبيوتر الذي ردّ الآن
+    private String wantedPrinter; // اختيرت من «طابعاتي»
+    private int search = 0;
+    private boolean pageReady = false; // صفحة الطباعة مفتوحة وتستقبل الأوامر
+    private static final String RETRY = "printcanon://retry";
+
     /** النص حسب لغة الهاتف: فرنسي، وإلا عربي. */
     private static String t(String ar, String fr) {
-        return "fr".equals(Locale.getDefault().getLanguage()) ? fr : ar;
-    }
-
-    private static String[] pick(String[] ar, String[] fr) {
         return "fr".equals(Locale.getDefault().getLanguage()) ? fr : ar;
     }
 
@@ -75,7 +84,17 @@ public class MainActivity extends Activity {
         st.setJavaScriptEnabled(true);
         st.setDomStorageEnabled(true);
 
+        web.addJavascriptInterface(new PageStore(), "PrintCanonApp");
+
         web.setWebViewClient(new WebViewClient() {
+            @SuppressWarnings("deprecation")
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, String url) {
+                if (!RETRY.equals(url)) return false;
+                connect(null);
+                return true;
+            }
+
             @Override
             public void onPageStarted(WebView v, String url, Bitmap icon) {
                 pageFailed = false;
@@ -83,7 +102,10 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView v, String url) {
-                if (isServerPage(url)) deliverToPage(); // عند الفشل تبقى الملفات منتظرة حتى «إعادة المحاولة»
+                if (isServerPage(url)) {
+                    v.clearHistory();
+                    deliverToPage();
+                } // عند الفشل تبقى الملفات منتظرة حتى «إعادة المحاولة»
             }
 
             @Override
@@ -95,12 +117,7 @@ public class MainActivity extends Activity {
             public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
                 if (req.isForMainFrame()) {
                     pageFailed = true;
-                    String html = "<html dir='" + t("rtl", "ltr") + "'><body style='font-family:sans-serif;text-align:center;padding:40px'>"
-                            + "<h3>" + t("تعذّر الاتصال بالكمبيوتر", "Impossible de joindre l'ordinateur") + "</h3>"
-                            + "<p>" + t("تأكد أن البرنامج يعمل على الكمبيوتر وأن الهاتف على نفس الواي فاي (وأوقف VPN).",
-                            "Vérifiez que le programme tourne sur le PC et que le téléphone est sur le même Wi-Fi (VPN désactivé).") + "</p>"
-                            + "<p><a href='" + server() + "'>" + t("إعادة المحاولة", "Réessayer") + "</a></p></body></html>";
-                    v.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+                    showNotFound();
                 }
             }
         });
@@ -124,16 +141,14 @@ public class MainActivity extends Activity {
             prefs.edit().putLong("lastCheck", System.currentTimeMillis()).apply();
             checkUpdate(false);
         }
-        if (server().isEmpty()) {
-            showServerDialog();
-        } else {
-            web.loadUrl(server()); // الملفات المشتركة تُسلَّم في onPageFinished
-        }
+        loadComputers();
+        if (pcs.list.isEmpty()) addComputer();
+        else connect(null); // الملفات المشتركة تُسلَّم في onPageFinished
     }
 
     // ------------------------------------------------------------ الربط بصفحة الطباعة
     private boolean isServerPage(String url) {
-        return !pageFailed && !server().isEmpty() && url != null && (url.equals(server()) || url.startsWith(server() + "/"));
+        return !pageFailed && !base.isEmpty() && url != null && (url.equals(base) || url.startsWith(base + "/"));
     }
 
     /** يعطي الصفحة رمز PIN والملفات. لا طباعة من هنا أبدًا: الصفحة تعرض المعاينة أولًا. */
@@ -150,10 +165,13 @@ public class MainActivity extends Activity {
                 }
                 return;
             }
-            web.evaluateJavascript("printCanonPin(" + JSONObject.quote(prefs.getString("pin", "")) + ")", null);
+            pageReady = true;
+            web.evaluateJavascript("printCanonPin(" + JSONObject.quote(current == null ? "" : current.pin) + ")", null);
+            applyWantedPrinter();
             if (pendingText != null) {
                 web.evaluateJavascript("printCanonText(" + JSONObject.quote(pendingText) + ","
                         + JSONObject.quote(pendingTitle == null ? "" : pendingTitle) + ")", null);
+                sharedText = pendingText;
                 pendingText = null;
                 return;
             }
@@ -176,7 +194,7 @@ public class MainActivity extends Activity {
 
     private WebResourceResponse openShared(Uri url) {
         String path = url.getPath();
-        if (path == null || !path.startsWith(SHARED_PATH) || !url.toString().startsWith(server() + SHARED_PATH)) return null;
+        if (path == null || !path.startsWith(SHARED_PATH) || base.isEmpty() || !url.toString().startsWith(base + SHARED_PATH)) return null;
         try {
             Uri file;
             synchronized (pageShares) {
@@ -188,54 +206,255 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------------------------ الإعدادات
-    private String server() {
-        return prefs.getString("server", "");
+    // ------------------------------------------------------------ أجهزة الكمبيوتر والطابعات
+
+    /** تستعمله صفحة الطباعة لحفظ خيارات كل طابعة. لا يعطيها رمز PIN ولا قائمة الأجهزة. */
+    private class PageStore {
+        @JavascriptInterface
+        public String load(String pc) {
+            return prefs.getString("page_" + pc, "");
+        }
+
+        @JavascriptInterface
+        public void save(String pc, String json) {
+            if (pc != null && pc.length() <= 40 && json != null && json.length() < 200000)
+                prefs.edit().putString("page_" + pc, json).apply();
+        }
+
+        @JavascriptInterface
+        public void printers(String pc, String json) {
+            runOnUiThread(() -> {
+                Computers.Pc p = pcs.byId(pc);
+                if (p == null || p != current) return;
+                try {
+                    List<Computers.Printer> l = Computers.parsePrinters(new JSONArray(json));
+                    p.printers.clear();
+                    p.printers.addAll(l);
+                    saveComputers();
+                } catch (Exception ignored) {
+                }
+            });
+        }
     }
 
-    private String normalize(String s) {
-        s = s.trim();
-        if (s.isEmpty()) return "";
-        if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        String hostPart = s.substring(s.indexOf("//") + 2);
-        if (!hostPart.contains(":")) s = s + ":8765";
-        return s;
+    private void loadComputers() {
+        pcs = Computers.parse(prefs.getString("pcs", "[]"));
+        String old = prefs.getString("server", ""); // إعدادات 1.5
+        if (pcs.list.isEmpty() && !old.isEmpty()) {
+            Computers.Pc p = fromAddress(old);
+            if (p != null) {
+                p.pin = prefs.getString("pin", "");
+                pcs.add(p);
+            }
+        }
+        int i = prefs.getInt("current", 0);
+        current = i >= 0 && i < pcs.list.size() ? pcs.list.get(i) : null;
     }
 
-    private void showServerDialog() {
+    private void saveComputers() {
+        prefs.edit().putString("pcs", pcs.json()).putInt("current", Math.max(0, pcs.list.indexOf(current))).apply();
+    }
+
+    /** 192.168.1.4 أو 192.168.1.4:8765، وإلا null. */
+    private Computers.Pc fromAddress(String s) {
+        s = s.trim().replaceFirst("^https?://", "").replaceFirst("/.*$", "");
+        if (!s.matches("[A-Za-z0-9.-]+(:[0-9]{1,5})?")) return null;
+        Computers.Pc p = new Computers.Pc();
+        int k = s.indexOf(':');
+        if (k > 0) p.port = s.substring(k + 1);
+        p.ips.add(k > 0 ? s.substring(0, k) : s);
+        return p;
+    }
+
+    private void message(String title, String text, String link) {
+        String html = "<html dir='" + t("rtl", "ltr") + "'><meta name='viewport' content='width=device-width'><body style='font-family:sans-serif;text-align:center;padding:40px 20px'><h3>"
+                + title + "</h3><p>" + text + "</p>" + link + "</body></html>";
+        web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+    }
+
+    private void showNotFound() {
+        base = "";
+        message(t("تعذّر الاتصال بالكمبيوتر", "Impossible de joindre l'ordinateur"),
+                t("تأكد أن البرنامج يعمل على الكمبيوتر وأن الهاتف على الشبكة نفسها (وأوقف VPN). إن تغيّر عنوان الكمبيوتر فامسح رمز QR مرة أخرى، وتبقى إعداداتك محفوظة.",
+                        "Vérifiez que le programme tourne sur le PC et que le téléphone est sur le même réseau (VPN désactivé). Si l'adresse du PC a changé, scannez à nouveau le QR : vos réglages sont conservés."),
+                "<p><a href='" + RETRY + "'>" + t("إعادة المحاولة", "Réessayer") + "</a></p>");
+    }
+
+    /** يتصل بالجهاز only، أو (null) بآخر جهاز استُعمل إن كان متاحًا وإلا بأي جهاز محفوظ متاح. */
+    private void connect(final Computers.Pc only) {
+        final int my = ++search;
+        base = "";
+        pageReady = false;
+        setTitle(only != null ? only.title() : "Print Canon");
+        message(t("جارٍ البحث عن الكمبيوتر…", "Recherche de l'ordinateur…"), only != null ? android.text.TextUtils.htmlEncode(only.title()) : "", "");
+        final List<Computers.Pc> list = only != null ? Collections.singletonList(only) : new ArrayList<>(pcs.list);
+        final Computers.Pc prefer = only != null ? only : current;
+        new Thread(() -> {
+            final Computers.Found f = Computers.find(list, prefer);
+            runOnUiThread(() -> {
+                if (my != search || isFinishing()) return; // بدأ بحث أحدث
+                if (f == null || !pcs.list.contains(f.pc)) {
+                    wantedPrinter = null;
+                    showNotFound();
+                    return;
+                }
+                current = pcs.confirm(f);
+                saveComputers();
+                base = f.base();
+                setTitle(current.title());
+                web.loadUrl(base + "/");
+            });
+        }).start();
+    }
+
+    private void applyWantedPrinter() {
+        if (wantedPrinter == null) return;
+        web.evaluateJavascript("window.printCanonPrinter&&printCanonPrinter(" + JSONObject.quote(wantedPrinter) + ")", null);
+        wantedPrinter = null;
+    }
+
+    private void choose(Computers.Pc p, String printer) {
+        wantedPrinter = printer;
+        if (p == current && pageReady) {
+            applyWantedPrinter();
+            return;
+        }
+        // الملف المشترك ينتقل مع المستخدم إلى الكمبيوتر الآخر
+        if (pendingText == null && pendingShares.isEmpty()) {
+            pendingText = sharedText;
+            synchronized (pageShares) {
+                pendingShares.addAll(pageShares);
+            }
+        }
+        connect(p);
+    }
+
+    /** كل طابعات كل الأجهزة في قائمة واحدة. */
+    private void showPrinters() {
+        if (pcs.list.isEmpty()) {
+            addComputer();
+            return;
+        }
+        final List<Computers.Pc> owners = new ArrayList<>();
+        final List<String> names = new ArrayList<>(), titles = new ArrayList<>();
+        for (Computers.Pc p : pcs.list) {
+            for (Computers.Printer x : p.printers) {
+                owners.add(p);
+                names.add(x.name);
+                titles.add("🖨 " + x.title() + "\n" + p.title());
+            }
+            if (p.printers.isEmpty()) { // لم يُفتح بعد
+                owners.add(p);
+                names.add(null);
+                titles.add("💻 " + p.title());
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(t("طابعاتي", "Mes imprimantes"))
+                .setItems(titles.toArray(new String[0]), (d, i) -> choose(owners.get(i), names.get(i)))
+                .setNeutralButton(t("إضافة كمبيوتر", "Ajouter un PC"), (d, w) -> addComputer())
+                .setNegativeButton(t("إلغاء", "Annuler"), null)
+                .show();
+    }
+
+    private void showComputers() {
+        if (pcs.list.isEmpty()) {
+            addComputer();
+            return;
+        }
+        String[] titles = new String[pcs.list.size()];
+        for (int i = 0; i < titles.length; i++) titles[i] = pcs.list.get(i).title();
+        final List<Computers.Pc> list = new ArrayList<>(pcs.list);
+        new AlertDialog.Builder(this)
+                .setTitle(t("أجهزة الكمبيوتر", "Ordinateurs"))
+                .setItems(titles, (d, i) -> editComputer(list.get(i)))
+                .setNegativeButton(t("إلغاء", "Annuler"), null)
+                .show();
+    }
+
+    private void addComputer() {
+        new AlertDialog.Builder(this)
+                .setTitle(t("إضافة كمبيوتر", "Ajouter un PC"))
+                .setMessage(t("على الكمبيوتر: أيقونة البرنامج بجانب الساعة ← «ربط هاتف»، ثم امسح الرمز. مرة واحدة لكل كمبيوتر.",
+                        "Sur le PC : icône près de l'horloge → connecter un téléphone, puis scannez le code. Une seule fois par PC."))
+                .setPositiveButton(t("مسح QR", "Scanner le QR"), (d, w) -> scanQr())
+                .setNeutralButton(t("إدخال العنوان يدويًا", "Saisir l'adresse"), (d, w) -> editComputer(null))
+                .setNegativeButton(t("إلغاء", "Annuler"), null)
+                .show();
+    }
+
+    private EditText input(LinearLayout box, String title, String value) {
+        TextView l = new TextView(this);
+        l.setText(title);
+        box.addView(l);
+        EditText e = new EditText(this);
+        e.setSingleLine(true);
+        e.setText(value);
+        box.addView(e);
+        return e;
+    }
+
+    /** p = null لإضافة جهاز جديد. */
+    private void editComputer(final Computers.Pc p) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (20 * getResources().getDisplayMetrics().density);
         box.setPadding(pad, pad, pad, 0);
+        final String shown = p == null || p.ips.isEmpty() ? "" : p.ips.get(0) + ":" + p.port;
+        final EditText name = input(box, t("الاسم، مثل: المكتب أو المنزل", "Nom, ex. : Bureau ou Maison"), p == null ? "" : p.title());
+        final EditText addr = input(box, t("العنوان، مثل 192.168.1.4:8765", "Adresse, ex. 192.168.1.4:8765"), shown);
+        final EditText pin = input(box, t("رمز PIN", "Code PIN"), p == null ? "" : p.pin);
 
-        final EditText addr = new EditText(this);
-        addr.setHint(t("عنوان الكمبيوتر مثل 192.168.1.4:8765", "Adresse du PC, ex. 192.168.1.4:8765"));
-        addr.setSingleLine(true);
-        addr.setText(server());
-        box.addView(addr);
-
-        final EditText pin = new EditText(this);
-        pin.setHint(t("رمز PIN (اختياري)", "Code PIN"));
-        pin.setSingleLine(true);
-        pin.setText(prefs.getString("pin", ""));
-        box.addView(pin);
-
-        new AlertDialog.Builder(this)
-                .setTitle(t("إعداد الاتصال", "Connexion"))
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(p == null ? t("إضافة كمبيوتر", "Ajouter un PC") : p.title())
                 .setView(box)
-                .setCancelable(!server().isEmpty())
-                .setPositiveButton(t("حفظ", "Enregistrer"), (d, w) -> {
-                    String s = normalize(addr.getText().toString());
-                    if (s.isEmpty()) {
-                        Toast.makeText(this, t("أدخل العنوان", "Saisissez l'adresse"), Toast.LENGTH_SHORT).show();
-                        showServerDialog();
-                        return;
-                    }
-                    prefs.edit().putString("server", s).putString("pin", pin.getText().toString().trim()).apply();
-                    web.loadUrl(s);
+                .setPositiveButton(t("حفظ", "Enregistrer"), null)
+                .setNegativeButton(t("إلغاء", "Annuler"), null);
+        if (p != null) b.setNeutralButton(t("حذف", "Supprimer"), (d, w) -> confirmDelete(p));
+        final AlertDialog dlg = b.create();
+        dlg.show();
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> { // يبقى مفتوحًا عند الخطأ
+            Computers.Pc n = fromAddress(addr.getText().toString());
+            if (n == null) {
+                addr.setError(t("عنوان غير صالح", "Adresse non valide"));
+                return;
+            }
+            dlg.dismiss();
+            Computers.Pc x = p;
+            if (x == null) {
+                x = pcs.add(n);
+            } else if (!shown.equals(n.ips.get(0) + ":" + n.port)) {
+                x.port = n.port;
+                x.ips.remove(n.ips.get(0));
+                x.ips.add(0, n.ips.get(0));
+            }
+            x.name = name.getText().toString().trim();
+            x.pin = pin.getText().toString().trim();
+            saveComputers();
+            if (p == null || p == current) {
+                pageReady = false; // العنوان أو الرمز تغيّر
+                choose(x, null);
+            }
+        });
+    }
+
+    private void confirmDelete(final Computers.Pc p) {
+        new AlertDialog.Builder(this)
+                .setTitle(t("حذف ", "Supprimer ") + p.title() + t("؟", " ?"))
+                .setMessage(t("تُحذف إعدادات طابعاته من هذا الهاتف.", "Les réglages de ses imprimantes seront effacés de ce téléphone."))
+                .setPositiveButton(t("حذف", "Supprimer"), (d, w) -> {
+                    boolean active = p == current;
+                    pcs.list.remove(p);
+                    if (active) current = null;
+                    saveComputers();
+                    if (!p.id.isEmpty()) prefs.edit().remove("page_" + p.id).apply();
+                    if (pcs.list.isEmpty()) {
+                        prefs.edit().remove("server").remove("pin").apply();
+                        search++;
+                        showNotFound();
+                        addComputer();
+                    } else if (active) connect(null);
                 })
-                .setNeutralButton(t("مسح QR", "Scanner le QR"), (d, w) -> scanQr())
                 .setNegativeButton(t("إلغاء", "Annuler"), null)
                 .show();
     }
@@ -304,68 +523,47 @@ public class MainActivity extends Activity {
                 .addOnSuccessListener(b -> applyQr(b.getRawValue()))
                 .addOnFailureListener(e -> {
                     Toast.makeText(this, t("تعذّر فتح الماسح، أدخل العنوان يدويًا", "Scanner indisponible, saisissez l'adresse"), Toast.LENGTH_LONG).show();
-                    showServerDialog();
+                    editComputer(null);
                 });
     }
 
     private void applyQr(String raw) {
-        if (raw == null || !raw.startsWith("printcanon://")) {
-            Toast.makeText(this, t("رمز QR غير صالح", "QR non valide"), Toast.LENGTH_LONG).show();
-            if (server().isEmpty()) showServerDialog();
-            return;
-        }
-        Uri u = Uri.parse(raw);
-        final String hosts = u.getQueryParameter("h");
-        String port = u.getQueryParameter("p");
-        final String pin = u.getQueryParameter("pin");
-        final String pr = u.getQueryParameter("pr");
-        if (hosts == null || hosts.isEmpty()) {
-            Toast.makeText(this, t("رمز QR غير صالح", "QR non valide"), Toast.LENGTH_LONG).show();
-            if (server().isEmpty()) showServerDialog();
-            return;
-        }
-        if (port == null || port.isEmpty()) port = "8765";
-        final String fPort = port;
-        Toast.makeText(this, t("جارٍ البحث عن الكمبيوتر…", "Recherche de l'ordinateur…"), Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            String chosen = null;
+        Uri u = raw != null && raw.startsWith("printcanon://") ? Uri.parse(raw) : null;
+        String hosts = u == null ? null : u.getQueryParameter("h");
+        Computers.Pc n = null;
+        if (hosts != null) {
+            String port = u.getQueryParameter("p");
             for (String h : hosts.split(",")) {
-                if (reachable("http://" + h + ":" + fPort)) {
-                    chosen = h;
-                    break;
-                }
+                Computers.Pc x = fromAddress(h + ":" + (port == null || port.isEmpty() ? "8765" : port));
+                if (x == null) continue;
+                if (n == null) n = x;
+                else n.ips.addAll(x.ips);
             }
-            final boolean ok = chosen != null;
-            final String host = ok ? chosen : hosts.split(",")[0];
-            runOnUiThread(() -> {
-                prefs.edit()
-                        .putString("server", "http://" + host + ":" + fPort)
-                        .putString("pin", pin == null ? "" : pin)
-                        .putString("printer", pr == null ? "" : pr)
-                        .apply();
-                Toast.makeText(this, ok ? t("✅ تم الاتصال وحفظ الإعدادات", "✅ Connecté, paramètres enregistrés")
-                        : t("حُفظت الإعدادات لكن الكمبيوتر لا يردّ الآن", "Paramètres enregistrés, mais le PC ne répond pas"), Toast.LENGTH_LONG).show();
-                web.loadUrl(server());
-            });
-        }).start();
+        }
+        if (n == null) {
+            Toast.makeText(this, t("رمز QR غير صالح", "QR non valide"), Toast.LENGTH_LONG).show();
+            return;
+        }
+        n.id = param(u, "i");
+        n.host = param(u, "n");
+        n.pin = param(u, "pin");
+        Computers.Pc p = pcs.add(n);
+        saveComputers();
+        Toast.makeText(this, t("✅ حُفظ: ", "✅ Enregistré : ") + p.title(), Toast.LENGTH_LONG).show();
+        pageReady = false;
+        choose(p, null);
     }
 
-    private boolean reachable(String base) {
-        try {
-            HttpURLConnection c = (HttpURLConnection) new URL(base + "/ping").openConnection();
-            c.setConnectTimeout(1500);
-            c.setReadTimeout(1500);
-            boolean ok = c.getResponseCode() == 200;
-            c.disconnect();
-            return ok;
-        } catch (Exception e) {
-            return false;
-        }
+    private static String param(Uri u, String key) {
+        String v = u.getQueryParameter(key);
+        return v == null ? "" : v;
     }
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        menu.add(0, 1, 0, t("تغيير عنوان الكمبيوتر", "Changer l'adresse du PC"));
+        menu.add(0, 1, 0, t("طابعاتي", "Imprimantes")).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        menu.add(0, 4, 0, t("إضافة كمبيوتر (مسح QR)", "Ajouter un PC (scanner le QR)"));
+        menu.add(0, 5, 0, t("أجهزة الكمبيوتر", "Ordinateurs"));
         menu.add(0, 2, 0, t("تحديث", "Actualiser"));
         menu.add(0, 3, 0, t("التحقق من تحديث التطبيق", "Vérifier les mises à jour"));
         return true;
@@ -373,8 +571,10 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
-        if (item.getItemId() == 1) showServerDialog();
-        else if (item.getItemId() == 2 && !server().isEmpty()) web.loadUrl(server());
+        if (item.getItemId() == 1) showPrinters();
+        else if (item.getItemId() == 4) scanQr();
+        else if (item.getItemId() == 5) showComputers();
+        else if (item.getItemId() == 2 && !pcs.list.isEmpty()) choose(null, null);
         else if (item.getItemId() == 3) checkUpdate(true);
         return true;
     }
