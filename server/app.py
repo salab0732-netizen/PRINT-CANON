@@ -769,11 +769,11 @@ def qr_page():
     all_hosts = lan_first(local_ips())
     lan = [h for h in all_hosts if h.startswith(("192.168.", "10.", "172."))]
     hosts = (lan or all_hosts)[:2]  # عناوين قليلة = رمز أبسط وأسهل في المسح
-    params = {"h": ",".join(hosts), "p": PORT, "i": pc_id(), "n": socket.gethostname()[:30]}
+    params = {"h": ",".join(hosts), "p": PORT, "i": pc_id()}  # الاسم يأخذه التطبيق من /id: رمز أقصر أسهل مسحًا
     if read_pin():
         params["pin"] = read_pin()
     payload = "printcanon://c?" + urlencode(params, safe=",")
-    svg = segno.make(payload, error="l").svg_inline(scale=10, border=4, dark="#000", light="#fff")
+    svg = segno.make(payload, error="l").svg_inline(border=4, dark="#000", light="#fff", omitsize=True)  # viewBox: يتمدد ولا يُقصّ
     return render_template_string(QR_PAGE, svg=svg, hosts=hosts, port=PORT, pin=read_pin())
 
 

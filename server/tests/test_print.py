@@ -331,3 +331,10 @@ def test_pc_id_is_kept_and_in_qr(web, monkeypatch):
 
 def test_id_does_not_reveal_pin(web):
     assert "1234" not in web.get("/id").get_data(as_text=True)
+
+
+def test_qr_is_scaled_not_cut(web, monkeypatch):
+    monkeypatch.setattr(srv, "local_ips", lambda: ["192.168.100.104", "192.168.156.101"])
+    page = web.get("/qr", headers={"Host": "127.0.0.1:8765"}).get_data(as_text=True)
+    svg = page[page.index("<svg"):page.index(">", page.index("<svg"))]
+    assert "viewBox=" in svg and "width=" not in svg and "height=" not in svg
