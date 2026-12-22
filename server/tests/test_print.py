@@ -544,6 +544,8 @@ def test_live_embedded_exam():
     import re
     u, ctype, data = weblink._follow(LIVE_EXAM)
     html = data.decode("utf-8", "replace")
+    n, st, hd, _ = weblink.request(LIVE_EXAM, 100, lambda s, t: False)
+    print("LIVE st", st, n, [(k, v[:90]) for k, v in hd.items()][:25])
     print("LIVE dbg", ascii(u[-40:]), ctype, len(data))
     for m in list(re.finditer(r"viewer\.html|\.pdf|<iframe", html))[:12]:
         print("LIVE ctx", ascii(html[max(0, m.start() - 160):m.end() + 200]))
