@@ -45,6 +45,7 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final int REQ_FILE = 1, REQ_SITE = 2;
+    private boolean siteOpen = false;
     private boolean pendingSite = false; // ملف جاء من متصفح الموقع وينتظر الصفحة
 
     private WebView web;
@@ -239,8 +240,9 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openSite(String url) {
             runOnUiThread(() -> {
-                if (pageReady && SiteActivity.isWeb(url))
-                    startActivityForResult(new Intent(MainActivity.this, SiteActivity.class).putExtra("url", url), REQ_SITE);
+                if (!pageReady || siteOpen || !SiteActivity.isWeb(url)) return;
+                siteOpen = true;
+                startActivityForResult(new Intent(MainActivity.this, SiteActivity.class).putExtra("url", url), REQ_SITE);
             });
         }
 
@@ -635,6 +637,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (req == REQ_SITE) {
+            siteOpen = false;
             if (res != RESULT_OK || SiteActivity.file == null) return;
             pendingSite = true;
             if (pageReady) deliverToPage();
