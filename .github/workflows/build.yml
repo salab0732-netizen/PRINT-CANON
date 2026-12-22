@@ -85,8 +85,7 @@ jobs:
             printf %s "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
             TYPE=release
           elif [ "$PUBLISH" = true ]; then
-            echo "::error::Add the secrets ANDROID_KEYSTORE_B64 and ANDROID_KEYSTORE_PASSWORD first (see README)."
-            exit 1
+            echo "::warning::No signing key: users must uninstall the old app before installing this APK (see README)."
           fi
           (cd android && gradle "assemble${TYPE^}" --no-daemon --stacktrace)
           cp "android/app/build/outputs/apk/$TYPE/app-$TYPE.apk" PrintCanon.apk
