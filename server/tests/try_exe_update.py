@@ -16,8 +16,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 folder = os.path.join(tempfile.mkdtemp(), "كانون للطباعة")
 os.mkdir(folder)
 exe = os.path.join(folder, "WiFiPrint.exe")
-shutil.copy(sys.argv[1], exe)
-shutil.copy(sys.argv[1], exe + ".new")
+new_exe = os.path.abspath(sys.argv[1])
+shutil.copy(new_exe, exe)
 
 
 def alive():
@@ -56,6 +56,8 @@ wait(alive)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app as srv  # noqa: E402
 
+time.sleep(3)
+shutil.copy(new_exe, exe + ".new")
 sys.frozen, sys.executable = True, exe
 srv._update.update(tag="v9.0.0")
 srv.install_update(exe + ".new")
