@@ -30,7 +30,13 @@ def alive():
 def wait(what, seconds=90):
     end = time.time() + seconds
     while not what():
-        assert time.time() < end, "timeout"
+        if time.time() > end:
+            titles = []
+            win32gui.EnumWindows(lambda h, _: titles.append((win32gui.GetClassName(h), win32gui.GetWindowText(h))) if win32gui.IsWindowVisible(h) else None, None)
+            for h in [x for x in [win32gui.FindWindow("#32770", None)] if x]:
+                win32gui.EnumChildWindows(h, lambda c, _: titles.append(win32gui.GetWindowText(c)), None)
+            subprocess.run(["tasklist", "/FI", "IMAGENAME eq WiFiPrint.exe"])
+            raise SystemExit(f"timeout: {titles} {os.listdir(folder)}")
         time.sleep(0.3)
 
 
