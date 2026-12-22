@@ -541,6 +541,12 @@ def test_live_embedded_exam():
     import time
     import weblink
 
+    import re
+    u, ctype, data = weblink._follow(LIVE_EXAM)
+    html = data.decode("utf-8", "replace")
+    print("LIVE dbg", ascii(u[-40:]), ctype, len(data))
+    for m in list(re.finditer(r"viewer\.html|\.pdf|<iframe", html))[:12]:
+        print("LIVE ctx", ascii(html[max(0, m.start() - 160):m.end() + 200]))
     t = time.time()
     got = weblink.direct_file(LIVE_EXAM)
     print("LIVE exam", got and (got[1], len(got[0]), ascii(got[2])), round(time.time() - t, 1), "s")

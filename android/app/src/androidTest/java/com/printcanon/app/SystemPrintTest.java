@@ -101,17 +101,16 @@ public class SystemPrintTest {
         Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
         for (String page : new String[]{"/exam", "/exam-download"}) {
             SiteActivity.file = null;
-            ActivityScenario<SiteActivity> a = ActivityScenario.launchActivityForResult(
-                    new Intent(c, SiteActivity.class).putExtra("url", PC + page));
+            c.startActivity(new Intent(c, SiteActivity.class).putExtra("url", PC + page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             if (page.equals("/exam")) {
-                Thread.sleep(3000);
-                find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 10000).click();
+                find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 60000);
+                Thread.sleep(8000);
+                find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 5000).click();
             } else find(By.text("DOWNLOAD"), 15000).click();
             for (int i = 0; i < 20 && SiteActivity.file == null; i++) Thread.sleep(500);
             assertNotNull(page, SiteActivity.file);
             assertTrue(SiteActivity.fileName, SiteActivity.fileName.endsWith(".pdf"));
             Log.i("E2E", "SITE " + page + " " + SiteActivity.fileName + " " + SiteActivity.file.length);
-            a.close();
         }
     }
 
