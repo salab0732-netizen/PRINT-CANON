@@ -581,3 +581,31 @@ def test_refused_link_opens_in_phone_browser(web, monkeypatch, status):
     _reply(monkeypatch, (None, status, {"Content-Type": "text/html"}, b"x"))
     r = web.post("/upload", data={"pin": "1234", "text": "https://example.com/x"}).get_json()
     assert r["code"] == 424
+
+
+@pytest.mark.skipif(not srv.IS_WINDOWS, reason="يحتاج ويندوز")
+def test_autostart_sees_task_manager_choice(monkeypatch):
+    import winreg
+
+    monkeypatch.setattr(srv, "RUN_NAME", "WiFiPrintTest")
+    try:
+        assert not srv.autostart_on()
+        srv.set_autostart(True)
+        assert srv.autostart_on()
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, srv.APPROVED_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "WiFiPrintTest", 0, winreg.REG_BINARY, bytes([3] + [0] * 11))
+        assert srv.autostart_value() and not srv.autostart_on()
+        srv.set_autostart(True)
+        assert srv.autostart_on()
+    finally:
+        srv.set_autostart(False)
+    assert not srv.autostart_on()
+
+
+@pytest.mark.skipif(not srv.IS_WINDOWS, reason="يحتاج ويندوز")
+def test_start_log(monkeypatch):
+    os.makedirs(srv.DATA_DIR, exist_ok=True)
+    monkeypatch.setattr(sys, "argv", ["x", "--startup"])
+    srv.log_start()
+    with open(os.path.join(srv.DATA_DIR, "start.log"), encoding="utf-8") as f:
+        assert " windows boot+" in f.read()

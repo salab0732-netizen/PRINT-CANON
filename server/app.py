@@ -954,12 +954,14 @@ def after_update_cleanup():
 # ---------------------------------------------------------------- التشغيل في الخلفية (أيقونة بجانب الساعة)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WiFiPrint"
+# هنا يسجّل ويندوز ما أوقفه المستخدم من «مدير المهام ← بدء التشغيل»، فلا يعمل البرنامج رغم وجوده في Run
+APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 _mutex = None
 
 
 def run_command():
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
+        return f'"{sys.executable}" --startup'
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     return f'"{pythonw}" "{os.path.abspath(__file__)}"'
 
@@ -974,8 +976,51 @@ def autostart_value():
         return None
 
 
-def set_autostart(on):
+def autostart_on():
     import winreg
+
+    if autostart_value() is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY) as k:
+            state = winreg.QueryValueEx(k, RUN_NAME)[0]
+        return not (state and state[0] & 1)  # رقم فردي = موقوف
+    except OSError:
+        return True
+
+
+def log_start():
+    """سجل صغير يبيّن هل شغّل ويندوز البرنامج، وبعد كم ثانية من الإقلاع."""
+    import ctypes
+
+    path = os.path.join(DATA_DIR, "start.log")
+    lines = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()[-29:]
+    except (OSError, UnicodeDecodeError):
+        pass
+    tick = ctypes.windll.kernel32.GetTickCount64
+    tick.restype = ctypes.c_uint64
+    how = "windows" if "--startup" in sys.argv else "update" if "--after-update" in sys.argv else "user"
+    lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} v{APP_VERSION} {how} boot+{tick() // 1000}s")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def set_autostart(on):
+    """يستدعيه المستخدم من القائمة (أو أول تشغيل)، فيلغي أيضًا إيقافه السابق من مدير المهام."""
+    import winreg
+
+    if on:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, RUN_NAME)
+        except OSError:
+            pass
 
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if on:
@@ -1032,13 +1077,14 @@ def tray_main():
         time.sleep(0.3)
 
     os.makedirs(DATA_DIR, exist_ok=True)
+    log_start()
     flag = os.path.join(DATA_DIR, "first_run.flag")
     first = not os.path.exists(flag)
     if first:  # أول تشغيل: فعّل التشغيل مع ويندوز وافتح صفحة الربط
         set_autostart(True)
         with open(flag, "w") as f:
             f.write("1")
-    elif autostart_value() is not None and autostart_value() != run_command():
+    elif autostart_on() and autostart_value() != run_command():
         set_autostart(True)  # الملف انتقل لمكان آخر: صحّح المسار
 
     new_pin = ensure_pin()
@@ -1052,7 +1098,7 @@ def tray_main():
         import pystray
 
         def toggle_auto(icon, item):
-            set_autostart(autostart_value() is None)
+            set_autostart(not autostart_on())
 
         def open_settings(icon, item):
             os.startfile(DATA_DIR)
@@ -1091,7 +1137,7 @@ def tray_main():
             pystray.MenuItem("التحقق من التحديثات — Mises à jour", manual_check),
             pystray.MenuItem("تحديث تلقائي — Mise à jour automatique", lambda i, it: set_auto_update(not auto_update_on()),
                              checked=lambda item: auto_update_on()),
-            pystray.MenuItem("التشغيل مع ويندوز — Démarrer avec Windows", toggle_auto, checked=lambda item: autostart_value() is not None),
+            pystray.MenuItem("التشغيل مع ويندوز — Démarrer avec Windows", toggle_auto, checked=lambda item: autostart_on()),
             pystray.MenuItem("مجلد الإعدادات (PIN) — Paramètres", open_settings),
             pystray.MenuItem("خروج — Quitter", quit_app),
         )
