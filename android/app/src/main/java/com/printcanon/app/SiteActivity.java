@@ -48,6 +48,7 @@ public class SiteActivity extends Activity {
     private WebView web;
     private String wanted; // رمز مؤقت لملف blob طلبه المستخدم
     private volatile boolean busy = false;
+    private final java.util.Set<String> tried = new java.util.HashSet<>();
 
     private static String t(String ar, String fr) {
         return "fr".equals(Locale.getDefault().getLanguage()) ? fr : ar;
@@ -87,6 +88,15 @@ public class SiteActivity extends Activity {
             public void onPageStarted(WebView v, String u, android.graphics.Bitmap icon) {
                 setTitle(Uri.parse(u).getHost());
             }
+
+            @Override
+            public void onPageFinished(WebView v, String u) { // الصفحة تعرض ملفًا: معاينة فورية دون أي ضغط
+                if (busy || !isWeb(u)) return;
+                v.evaluateJavascript(FIND, r -> {
+                    String f = text(r);
+                    if (isWeb(f) && tried.add(f)) fetch(f, URLUtil.guessFileName(f, null, "application/pdf"));
+                });
+            }
         });
         web.setWebChromeClient(new WebChromeClient());
         web.setDownloadListener((u, agent, disposition, mime, size) -> {
@@ -102,22 +112,35 @@ public class SiteActivity extends Activity {
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         menu.add(0, 1, 0, t("معاينة", "Aperçu")).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        menu.add(0, 2, 0, t("فتح في متصفح الهاتف", "Ouvrir dans le navigateur"));
         return true;
     }
 
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
-        if (item.getItemId() != 1 || busy) return true;
-        web.evaluateJavascript(FIND, r -> {
-            String u = "";
+        if (item.getItemId() == 2) {
             try {
-                u = new org.json.JSONArray("[" + r + "]").optString(0);
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(web.getUrl() == null ? getIntent().getStringExtra("url") : web.getUrl())));
+                Toast.makeText(this, t("في المتصفح: ⋮ ← مشاركة ← طباعة ← اختر طابعتك", "Dans le navigateur : ⋮ → Partager → Imprimer → votre imprimante"), Toast.LENGTH_LONG).show();
             } catch (Exception ignored) {
             }
+            return true;
+        }
+        if (item.getItemId() != 1 || busy) return true;
+        web.evaluateJavascript(FIND, r -> {
+            String u = text(r);
             if (isWeb(u)) fetch(u, URLUtil.guessFileName(u, null, "application/pdf"));
             else printPage();
         });
         return true;
+    }
+
+    private static String text(String js) {
+        try {
+            return new org.json.JSONArray("[" + js + "]").optString(0);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /** لا يوجد ملف في الصفحة: نافذة طباعة أندرويد للصفحة نفسها، وفيها المعاينة والطابعات. */

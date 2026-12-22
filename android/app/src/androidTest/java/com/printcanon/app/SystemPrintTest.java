@@ -45,9 +45,7 @@ public class SystemPrintTest {
         return o;
     }
 
-    @Test
-    public void printsFromAndroidDialog() throws Exception {
-        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+    private static void savePc(Context c) throws Exception {
         String id = new JSONObject(Computers.get(PC + "/id", 5000, 4096)).getString("id");
         Computers all = new Computers();
         Computers.Pc pc = new Computers.Pc();
@@ -58,6 +56,12 @@ public class SystemPrintTest {
         pc.printers.add(new Computers.Printer("HP Color 400", "Ma couleur"));
         all.list.add(pc);
         c.getSharedPreferences("cfg", Context.MODE_PRIVATE).edit().putString("pcs", all.json()).commit();
+    }
+
+    @Test
+    public void printsFromAndroidDialog() throws Exception {
+        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        savePc(c);
 
         ActivityScenario.launch(new Intent(c, MainActivity.class)).onActivity(a -> {
             WebView w = new WebView(a);
@@ -102,34 +106,27 @@ public class SystemPrintTest {
         for (String page : new String[]{"/exam", "/exam-download"}) {
             SiteActivity.file = null;
             c.startActivity(new Intent(c, SiteActivity.class).putExtra("url", PC + page).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            if (page.equals("/exam")) {
-                find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 60000);
-                Thread.sleep(8000);
-                find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 5000).click();
-            } else find(By.text("DOWNLOAD"), 15000).click();
-            for (int i = 0; i < 20 && SiteActivity.file == null; i++) Thread.sleep(500);
+            if (!page.equals("/exam")) find(By.text("DOWNLOAD"), 60000).click(); // والأولى تُفتح وحدها
+            for (int i = 0; i < 120 && SiteActivity.file == null; i++) Thread.sleep(500);
             assertNotNull(page, SiteActivity.file);
             assertTrue(SiteActivity.fileName, SiteActivity.fileName.endsWith(".pdf"));
             Log.i("E2E", "SITE " + page + " " + SiteActivity.fileName + " " + SiteActivity.file.length);
         }
     }
 
-    /** للاطلاع فقط: هل يفتح الموقع الحقيقي في هذا المتصفح؟ لا نلمس أي فحص. */
+    /** مشاركة رابط موقع يرفض البرامج: يفتح المتصفح الداخلي، ثم تظهر المعاينة في صفحة الطباعة دون أي ضغط. */
     @Test
-    public void lookAtRealSite() throws Exception {
+    public void sharedLinkShowsPreviewByItself() throws Exception {
         Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        try (ActivityScenario<SiteActivity> a = ActivityScenario.launch(new Intent(c, SiteActivity.class)
-                .putExtra("url", "https://www.dzexams.com/ar/documents/dGlVRExjdHdBdHNrb1RBREpQdnFSUT09"))) {
-            for (int i = 0; i < 4; i++) {
-                Thread.sleep(6000);
-                a.onActivity(x -> {
-                    WebView w = (WebView) ((android.view.ViewGroup) x.findViewById(android.R.id.content)).getChildAt(0);
-                    Log.i("E2E", "REAL title=" + w.getTitle());
-                    w.evaluateJavascript("JSON.stringify([...document.querySelectorAll('iframe,embed,object')].map(e=>(e.src||e.data||'').slice(0,160)))"
-                            + "+' | '+JSON.stringify([...document.querySelectorAll('a,button')].filter(e=>/تحميل/.test(e.textContent)).slice(0,4).map(e=>e.outerHTML.slice(0,220)))",
-                            r -> Log.i("E2E", "REAL " + r));
-                });
-            }
+        savePc(c);
+        c.startActivity(new Intent(c, MainActivity.class).setAction(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "http://10.0.2.2:8765/exam").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        String got = "";
+        for (int i = 0; i < 90 && !got.contains("pdf"); i++) {
+            Thread.sleep(1000);
+            got = Computers.get(PC + "/previewed", 5000, 4096);
         }
+        Log.i("E2E", "PREVIEWED " + got);
+        assertTrue(got, got.contains(".pdf"));
     }
 }

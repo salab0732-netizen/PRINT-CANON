@@ -105,7 +105,7 @@ def _follow(url):
     for _ in range(8):
         nxt, status, headers, data = request(url, MAX_FILE, lambda s, t: s == 200 and t.startswith(FILES))
         if nxt is None:
-            if (headers.get("cf-mitigated") or "").lower() == "challenge":
+            if status in (401, 403, 429) or status >= 500 or (headers.get("cf-mitigated") or "").lower() == "challenge":
                 raise UserError(*BLOCKED, BLOCKED_CODE)
             return url, (headers.get("Content-Type") or "").lower(), data
         url = nxt

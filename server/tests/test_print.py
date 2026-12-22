@@ -541,19 +541,23 @@ def test_live_embedded_exam():
     import time
     import weblink
 
-    import re
-    u, ctype, data = weblink._follow(LIVE_EXAM)
-    html = data.decode("utf-8", "replace")
-    n, st, hd, _ = weblink.request(LIVE_EXAM, 100, lambda s, t: False)
-    print("LIVE st", st, n, [(k, v[:90]) for k, v in hd.items()][:25])
-    print("LIVE dbg", ascii(u[-40:]), ctype, len(data))
-    for m in list(re.finditer(r"viewer\.html|\.pdf|<iframe", html))[:12]:
-        print("LIVE ctx", ascii(html[max(0, m.start() - 160):m.end() + 200]))
     t = time.time()
-    got = weblink.direct_file(LIVE_EXAM)
+    try:
+        got = weblink.direct_file(LIVE_EXAM)
+    except UserError as e:
+        assert e.code == 424
+        print("LIVE exam: the site refused this machine")
+        return
     print("LIVE exam", got and (got[1], len(got[0]), ascii(got[2])), round(time.time() - t, 1), "s")
     assert got[1] == ".pdf"
 
 
 LIVE_EXAM = ("https://eddirasa.com/%D8%A5%D8%AE%D8%AA%D8%A8%D8%A7%D8%B1-%D8%A7%D9%84%D9%81%D8%B5%D9%84-%D8%A7%D9%84%D8%AB%D8%A7%D9%84%D8%AB-"
              "%D9%81%D9%8A-%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%B6%D9%8A%D8%A7%D8%AA-%D8%A7%D9%84%D8%B3%D9%86-41/")
+
+
+@pytest.mark.parametrize("status", [403, 429, 520])
+def test_refused_link_opens_in_phone_browser(web, monkeypatch, status):
+    _reply(monkeypatch, (None, status, {"Content-Type": "text/html"}, b"x"))
+    r = web.post("/upload", data={"pin": "1234", "text": "https://example.com/x"}).get_json()
+    assert r["code"] == 424
