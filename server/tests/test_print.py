@@ -338,3 +338,56 @@ def test_qr_is_scaled_not_cut(web, monkeypatch):
     page = web.get("/qr", headers={"Host": "127.0.0.1:8765"}).get_data(as_text=True)
     svg = page[page.index("<svg"):page.index(">", page.index("<svg"))]
     assert "viewBox=" in svg and "width=" not in svg and "height=" not in svg
+
+
+# ------------------------------------------------ Pinterest
+def test_find_pin():
+    import pins
+
+    assert pins.find_pin("Take a look! 📌\nhttps://pin.it/4AbCd") == "https://pin.it/4AbCd"
+    assert pins.find_pin("https://fr.pinterest.com/pin/123/") and pins.find_pin("https://www.pinterest.co.uk/pin/1/")
+    for t in ("انظر https://example.com", "https://pinterest.com.evil.example/pin/1", "https://evilpin.it/x",
+              "https://pin.it/a https://pin.it/b", "https://pinterest.evil.com/x", "نص عادي"):
+        assert pins.find_pin(t) is None, t
+
+
+@pytest.mark.parametrize("original_ok", [True, False])
+def test_pinterest_share_prints_the_image(web, monkeypatch, original_ok):
+    import pins
+    from PIL import Image
+
+    b = io.BytesIO()
+    Image.new("RGB", (600, 900), "white").save(b, "JPEG")
+    seen = []
+
+    def fake(url, limit):
+        seen.append(url)
+        if url == "https://pin.it/x":
+            return "https://www.pinterest.com/pin/1/", b""
+        if "/pin/1/" in url:
+            return None, b'<meta content="https://i.pinimg.com/736x/a/b.jpg" data-app="true" property="og:image"/>'
+        if "originals" in url and not original_ok:
+            raise OSError("HTTP 403")
+        return None, b.getvalue()
+    monkeypatch.setattr(pins, "_open", fake)
+    r = web.post("/upload", data={"pin": "1234", "text": "Take a look! 📌\nhttps://pin.it/x"}).get_json()
+    assert r["ok"] and r["total"] == 1, r
+    assert seen[-1] == f"https://i.pinimg.com/{'originals' if original_ok else '736x'}/a/b.jpg"
+
+
+def test_pinterest_failure_is_explained(web, monkeypatch):
+    import pins
+
+    for step in ((None, b"<html>login</html>"), ("http://192.168.1.1/", b"")):
+        monkeypatch.setattr(pins, "_open", lambda url, limit, step=step: step)
+        r = web.post("/upload", data={"pin": "1234", "text": "https://pin.it/x"}).get_json()
+        assert not r["ok"] and "Pinterest" in r["message"]
+
+
+@pytest.mark.skipif(not os.environ.get("LIVE_WEB"), reason="يحتاج الإنترنت")
+def test_live_pinterest():
+    import pins
+    from PIL import Image
+
+    data, ext = pins.download("https://www.pinterest.com/pin/524387950386303800/")
+    print("LIVE", ext, len(data), Image.open(io.BytesIO(data)).size)

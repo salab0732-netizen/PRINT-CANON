@@ -41,6 +41,11 @@ jobs:
       - run: pip install -r server/requirements.txt pyinstaller pytest
       - name: Tests
         run: python -m pytest -q server/tests
+      - name: Pinterest (live, does not block the build)
+        continue-on-error: true
+        env:
+          LIVE_WEB: 1
+        run: python -m pytest -q -s server/tests -k live
       - name: Build WiFiPrint.exe
         working-directory: server
         run: pyinstaller --onefile --noconsole --name WiFiPrint --collect-all pymupdf --hidden-import win32timezone --hidden-import pystray._win32 --add-data "templates;templates" --add-data "../VERSION;." app.py
