@@ -322,7 +322,12 @@ async function ensure(d){
   if(d.file&&d.file.size>MAX)throw new Fail(t('big'),413);
   if(f.pin&&!f.pin.value.trim()){f.pin.focus();throw new Fail(t('needPin'),403)}
   if(!d.up)d.up=(async()=>{const fd=new FormData();if(d.file)fd.set('file',d.file,d.name);else{fd.set('text',d.text);fd.set('name',d.name)}Object.assign(d,await post('/upload',fd))})();
-  try{await d.up}finally{d.up=null}
+  try{await d.up}
+  catch(e){ // الموقع لا يقبل إلا متصفحًا: يفتحه التطبيق للمستخدم
+    const u=e.code===424&&d.text&&d.text.match(/https?:\/\/\S+/i);
+    if(u&&APP&&APP.openSite)APP.openSite(u[0]);
+    throw e;
+  }finally{d.up=null}
 }
 async function withDoc(d,url,make){
   await ensure(d);

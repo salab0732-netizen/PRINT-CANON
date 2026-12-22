@@ -44,7 +44,8 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
 
-    private static final int REQ_FILE = 1;
+    private static final int REQ_FILE = 1, REQ_SITE = 2;
+    private boolean pendingSite = false; // ملف جاء من متصفح الموقع وينتظر الصفحة
 
     private WebView web;
     private SharedPreferences prefs;
@@ -168,6 +169,15 @@ public class MainActivity extends Activity {
             pageReady = true;
             web.evaluateJavascript("printCanonPin(" + JSONObject.quote(current == null ? "" : current.pin) + ")", null);
             applyWantedPrinter();
+            if (pendingSite) {
+                pendingSite = false;
+                pendingText = sharedText = null;
+                HashMap<String, String> o = new HashMap<>();
+                o.put("name", SiteActivity.fileName);
+                o.put("url", SHARED_PATH + "site");
+                web.evaluateJavascript("printCanonShared([" + new JSONObject(o) + "])", null);
+                return;
+            }
             if (pendingText != null) {
                 web.evaluateJavascript("printCanonText(" + JSONObject.quote(pendingText) + ","
                         + JSONObject.quote(pendingTitle == null ? "" : pendingTitle) + ")", null);
@@ -195,6 +205,10 @@ public class MainActivity extends Activity {
     private WebResourceResponse openShared(Uri url) {
         String path = url.getPath();
         if (path == null || !path.startsWith(SHARED_PATH) || base.isEmpty() || !url.toString().startsWith(base + SHARED_PATH)) return null;
+        if (path.equals(SHARED_PATH + "site")) {
+            byte[] d = SiteActivity.file;
+            return d == null ? null : new WebResourceResponse("application/octet-stream", null, new java.io.ByteArrayInputStream(d));
+        }
         try {
             Uri file;
             synchronized (pageShares) {
@@ -219,6 +233,15 @@ public class MainActivity extends Activity {
         public void save(String pc, String json) {
             if (pc != null && pc.length() <= 40 && json != null && json.length() < 200000)
                 prefs.edit().putString("page_" + pc, json).apply();
+        }
+
+        /** الموقع لا يفتح إلا في متصفح: يتصفحه المستخدم بنفسه داخل التطبيق. */
+        @JavascriptInterface
+        public void openSite(String url) {
+            runOnUiThread(() -> {
+                if (pageReady && SiteActivity.isWeb(url))
+                    startActivityForResult(new Intent(MainActivity.this, SiteActivity.class).putExtra("url", url), REQ_SITE);
+            });
         }
 
         @JavascriptInterface
@@ -611,7 +634,19 @@ public class MainActivity extends Activity {
             filePathCallback = null;
             return;
         }
+        if (req == REQ_SITE) {
+            if (res != RESULT_OK || SiteActivity.file == null) return;
+            pendingSite = true;
+            if (pageReady) deliverToPage();
+            return;
+        }
         super.onActivityResult(req, res, data);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (isFinishing()) SiteActivity.file = null;
+        super.onDestroy();
     }
 
     // ------------------------------------------------------------ المشاركة المباشرة

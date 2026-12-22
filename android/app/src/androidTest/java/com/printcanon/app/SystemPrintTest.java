@@ -76,10 +76,10 @@ public class SystemPrintTest {
         });
 
         find(By.res(SPOOLER + "destination_spinner"), 30000).click();
-        UiObject2 mine = device.wait(Until.findObject(By.text("Ma couleur")), 8000);
+        UiObject2 mine = device.wait(Until.findObject(By.text(java.util.regex.Pattern.compile("Ma couleur|HP Color 400"))), 8000);
         if (mine == null) {
             find(By.textStartsWith("All printers"), 3000).click();
-            mine = find(By.text("Ma couleur"), 15000);
+            mine = find(By.text(java.util.regex.Pattern.compile("Ma couleur|HP Color 400")), 15000);
         }
         mine.click();
         find(By.res(SPOOLER + "print_button").enabled(true), 30000).click();
@@ -93,5 +93,44 @@ public class SystemPrintTest {
         }
         Log.i("E2E", "SERVER GOT " + got);
         assertTrue(got, got.contains("HP Color 400") && got.contains("DzExams"));
+    }
+
+    /** المتصفح الداخلي: الصفحة تعرض ملف PDF، و«معاينة» تسلّمه إلى صفحة الطباعة من الذاكرة. */
+    @Test
+    public void sitePdfGoesToPreview() throws Exception {
+        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        for (String page : new String[]{"/exam", "/exam-download"}) {
+            SiteActivity.file = null;
+            ActivityScenario<SiteActivity> a = ActivityScenario.launchActivityForResult(
+                    new Intent(c, SiteActivity.class).putExtra("url", PC + page));
+            if (page.equals("/exam")) {
+                Thread.sleep(3000);
+                find(By.text(java.util.regex.Pattern.compile("(?i)معاينة|Aperçu")), 10000).click();
+            } else find(By.text("DOWNLOAD"), 15000).click();
+            for (int i = 0; i < 20 && SiteActivity.file == null; i++) Thread.sleep(500);
+            assertNotNull(page, SiteActivity.file);
+            assertTrue(SiteActivity.fileName, SiteActivity.fileName.endsWith(".pdf"));
+            Log.i("E2E", "SITE " + page + " " + SiteActivity.fileName + " " + SiteActivity.file.length);
+            a.close();
+        }
+    }
+
+    /** للاطلاع فقط: هل يفتح الموقع الحقيقي في هذا المتصفح؟ لا نلمس أي فحص. */
+    @Test
+    public void lookAtRealSite() throws Exception {
+        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        try (ActivityScenario<SiteActivity> a = ActivityScenario.launch(new Intent(c, SiteActivity.class)
+                .putExtra("url", "https://www.dzexams.com/ar/documents/dGlVRExjdHdBdHNrb1RBREpQdnFSUT09"))) {
+            for (int i = 0; i < 4; i++) {
+                Thread.sleep(6000);
+                a.onActivity(x -> {
+                    WebView w = (WebView) ((android.view.ViewGroup) x.findViewById(android.R.id.content)).getChildAt(0);
+                    Log.i("E2E", "REAL title=" + w.getTitle());
+                    w.evaluateJavascript("JSON.stringify([...document.querySelectorAll('iframe,embed,object')].map(e=>(e.src||e.data||'').slice(0,160)))"
+                            + "+' | '+JSON.stringify([...document.querySelectorAll('a,button')].filter(e=>/تحميل/.test(e.textContent)).slice(0,4).map(e=>e.outerHTML.slice(0,220)))",
+                            r -> Log.i("E2E", "REAL " + r));
+                });
+            }
+        }
     }
 }

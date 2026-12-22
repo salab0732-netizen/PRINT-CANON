@@ -33,6 +33,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SiteActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false" />
+
         <!-- نافذة «طباعة» في أندرويد: المواقع وكل التطبيقات -->
         <service
             android:name=".PrintCanonService"

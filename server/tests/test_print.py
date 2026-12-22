@@ -494,7 +494,7 @@ def test_link_to_pdf_file_is_downloaded(web, monkeypatch):
 def test_blocked_site_is_explained_quickly(web, monkeypatch):
     _reply(monkeypatch, (None, 403, {"cf-mitigated": "challenge", "Content-Type": "text/html"}, b"x"))
     r = web.post("/upload", data={"pin": "1234", "text": "https://example.com/x"}).get_json()
-    assert not r["ok"] and "Chrome" in r["message"]
+    assert not r["ok"] and "Chrome" in r["message"] and r["code"] == 424
 
 
 def test_normal_page_goes_to_edge(web, monkeypatch):
@@ -517,3 +517,35 @@ def test_live_exam_site():
     except UserError as e:
         print("LIVE blocked", ascii(e.args))
     assert weblink.direct_file("https://fr.wikipedia.org/wiki/Biskra") is None
+
+
+def test_exam_page_uses_its_embedded_pdf(web, monkeypatch):
+    import fitz
+    import weblink
+
+    base = "https://eddirasa.com/x/"
+    page = '<a href="/other.pdf">x</a><iframe src="/v/viewer.html?file=https%3A%2F%2Feddirasa.com%2Fu%2F%D8%A7%D8%AE%D8%AA%D8%A8%D8%A7%D8%B1%201.pdf#zoom=1"></iframe>'
+    assert weblink.embedded_pdf(page, base) == "https://eddirasa.com/u/اختبار 1.pdf"
+    assert weblink.embedded_pdf('<a href="a.pdf">1</a>', base) is None
+    assert weblink.embedded_pdf('<embed src="a.pdf">', base) == base + "a.pdf"
+    d = fitz.open()
+    d.new_page()
+    _reply(monkeypatch, (None, 200, {"Content-Type": "text/html; charset=UTF-8"}, page.encode()),
+           (None, 200, {"Content-Type": "application/pdf"}, d.tobytes()))
+    r = web.post("/upload", data={"pin": "1234", "text": base}).get_json()
+    assert r["ok"] and r["total"] == 1, r
+
+
+@pytest.mark.skipif(not os.environ.get("LIVE_WEB"), reason="يحتاج الإنترنت")
+def test_live_embedded_exam():
+    import time
+    import weblink
+
+    t = time.time()
+    got = weblink.direct_file(LIVE_EXAM)
+    print("LIVE exam", got and (got[1], len(got[0]), ascii(got[2])), round(time.time() - t, 1), "s")
+    assert got[1] == ".pdf"
+
+
+LIVE_EXAM = ("https://eddirasa.com/%D8%A5%D8%AE%D8%AA%D8%A8%D8%A7%D8%B1-%D8%A7%D9%84%D9%81%D8%B5%D9%84-%D8%A7%D9%84%D8%AB%D8%A7%D9%84%D8%AB-"
+             "%D9%81%D9%8A-%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%B6%D9%8A%D8%A7%D8%AA-%D8%A7%D9%84%D8%B3%D9%86-41/")
