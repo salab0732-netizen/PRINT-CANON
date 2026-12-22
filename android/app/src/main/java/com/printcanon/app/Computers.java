@@ -225,17 +225,21 @@ class Computers {
     }
 
     private static String get(String url) throws Exception {
+        return get(url, 2000, 4096);
+    }
+
+    static String get(String url, int readTimeout, int max) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
             c.setConnectTimeout(1500);
-            c.setReadTimeout(2000);
+            c.setReadTimeout(readTimeout);
             c.setInstanceFollowRedirects(false);
             if (c.getResponseCode() != 200) throw new Exception("HTTP");
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             try (InputStream in = c.getInputStream()) {
                 byte[] b = new byte[2048];
                 int n;
-                while (out.size() < 4096 && (n = in.read(b)) > 0) out.write(b, 0, n);
+                while (out.size() < max && (n = in.read(b)) > 0) out.write(b, 0, n);
             }
             return out.toString("UTF-8");
         } finally {

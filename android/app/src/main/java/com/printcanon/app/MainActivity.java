@@ -372,6 +372,23 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    /** الخدمة تعمل عادة مباشرة بعد التثبيت، وبعض الهواتف تطلب تفعيلها. */
+    private void showSystemPrint() {
+        new AlertDialog.Builder(this)
+                .setTitle(t("الطباعة من المواقع والتطبيقات", "Imprimer depuis les sites et applis"))
+                .setMessage(t("عند الضغط على «طباعة» في أي موقع أو تطبيق، اختر طابعتك من القائمة أعلى النافذة ← «كل الطابعات».\n\nإن لم تظهر، افتح الإعدادات وفعّل Print Canon.",
+                        "Après « Imprimer » dans un site ou une appli, choisissez votre imprimante dans la liste en haut → « Toutes les imprimantes ».\n\nSi elle n'apparaît pas, ouvrez les réglages et activez Print Canon."))
+                .setPositiveButton(t("فتح الإعدادات", "Ouvrir les réglages"), (d, w) -> {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_PRINT_SETTINGS));
+                    } catch (Exception e) {
+                        Toast.makeText(this, t("ابحث عن «الطباعة» في إعدادات الهاتف", "Cherchez « Impression » dans les paramètres"), Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton(t("إغلاق", "Fermer"), null)
+                .show();
+    }
+
     private void addComputer() {
         new AlertDialog.Builder(this)
                 .setTitle(t("إضافة كمبيوتر", "Ajouter un PC"))
@@ -564,6 +581,7 @@ public class MainActivity extends Activity {
         menu.add(0, 1, 0, t("طابعاتي", "Imprimantes")).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
         menu.add(0, 4, 0, t("إضافة كمبيوتر (مسح QR)", "Ajouter un PC (scanner le QR)"));
         menu.add(0, 5, 0, t("أجهزة الكمبيوتر", "Ordinateurs"));
+        menu.add(0, 6, 0, t("الطباعة من المواقع والتطبيقات", "Imprimer depuis les sites et applis"));
         menu.add(0, 2, 0, t("تحديث", "Actualiser"));
         menu.add(0, 3, 0, t("التحقق من تحديث التطبيق", "Vérifier les mises à jour"));
         return true;
@@ -575,6 +593,7 @@ public class MainActivity extends Activity {
         else if (item.getItemId() == 4) scanQr();
         else if (item.getItemId() == 5) showComputers();
         else if (item.getItemId() == 2 && !pcs.list.isEmpty()) choose(null, null);
+        else if (item.getItemId() == 6) showSystemPrint();
         else if (item.getItemId() == 3) checkUpdate(true);
         return true;
     }
