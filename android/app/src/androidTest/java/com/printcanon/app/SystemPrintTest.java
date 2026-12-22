@@ -1,0 +1,97 @@
+package com.printcanon.app;
+
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+import android.content.Context;
+import android.content.Intent;
+import android.print.PrintAttributes;
+import android.print.PrintManager;
+import android.util.Log;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import androidx.test.core.app.ActivityScenario;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.uiautomator.By;
+import androidx.test.uiautomator.BySelector;
+import androidx.test.uiautomator.UiDevice;
+import androidx.test.uiautomator.UiObject2;
+import androidx.test.uiautomator.Until;
+
+import org.json.JSONObject;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
+import java.io.ByteArrayOutputStream;
+
+/** يضغط «طباعة» كما يفعل Chrome، ويختار الطابعة من نافذة أندرويد، ويتأكد أن الملف وصل إلى برنامج الكمبيوتر. */
+@RunWith(AndroidJUnit4.class)
+public class SystemPrintTest {
+    private static final String PC = "http://10.0.2.2:8765";
+    private static final String SPOOLER = "com.android.printspooler:id/";
+    private final UiDevice device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation());
+
+    private UiObject2 find(BySelector s, int ms) throws Exception {
+        UiObject2 o = device.wait(Until.findObject(s), ms);
+        if (o == null) {
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            device.dumpWindowHierarchy(b);
+            for (String l : b.toString("UTF-8").split("(?=<node)"))
+                if (!l.contains("text=\"\"") || !l.contains("resource-id=\"\"")) Log.e("E2E", l.length() > 300 ? l.substring(0, 300) : l);
+        }
+        assertNotNull("not on screen: " + s, o);
+        return o;
+    }
+
+    @Test
+    public void printsFromAndroidDialog() throws Exception {
+        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String id = new JSONObject(Computers.get(PC + "/id", 5000, 4096)).getString("id");
+        Computers all = new Computers();
+        Computers.Pc pc = new Computers.Pc();
+        pc.id = id;
+        pc.name = "Bureau";
+        pc.pin = "1234";
+        pc.ips.add("10.0.2.2");
+        pc.printers.add(new Computers.Printer("HP Color 400", "Ma couleur"));
+        all.list.add(pc);
+        c.getSharedPreferences("cfg", Context.MODE_PRIVATE).edit().putString("pcs", all.json()).commit();
+
+        ActivityScenario.launch(new Intent(c, MainActivity.class)).onActivity(a -> {
+            WebView w = new WebView(a);
+            w.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageFinished(WebView v, String url) {
+                    ((PrintManager) a.getSystemService(Context.PRINT_SERVICE)).print("DzExams",
+                            v.createPrintDocumentAdapter("DzExams"),
+                            new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).build());
+                }
+            });
+            a.setTitle("e2e");
+            w.setTag("keep");
+            a.getWindow().getDecorView().setTag(w);
+            w.loadDataWithBaseURL(null, "<h1>إختبار الفصل الثالث</h1>", "text/html", "utf-8", null);
+        });
+
+        find(By.res(SPOOLER + "destination_spinner"), 30000).click();
+        UiObject2 mine = device.wait(Until.findObject(By.text("Ma couleur")), 8000);
+        if (mine == null) {
+            find(By.textStartsWith("All printers"), 3000).click();
+            mine = find(By.text("Ma couleur"), 15000);
+        }
+        mine.click();
+        find(By.res(SPOOLER + "print_button").enabled(true), 30000).click();
+        UiObject2 ok = device.wait(Until.findObject(By.res("android:id/button1")), 4000); // تأكيد أول استعمال
+        if (ok != null) ok.click();
+
+        String got = "";
+        for (int i = 0; i < 40 && got.isEmpty(); i++) {
+            Thread.sleep(1000);
+            got = Computers.get(PC + "/last", 5000, 4096);
+        }
+        Log.i("E2E", "SERVER GOT " + got);
+        assertTrue(got, got.contains("HP Color 400") && got.contains("DzExams"));
+    }
+}

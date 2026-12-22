@@ -12,9 +12,10 @@ from webpdf import check_link
 TIMEOUT, MAX_FILE = 15, 40_000_000
 EXT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
 FILES = ("application/pdf", "application/octet-stream", "image/")
-BLOCKED = ("هذا الموقع يمنع البرامج من فتح صفحاته. نزّل الملف من الموقع وشاركه، أو في Chrome: ⋮ ← مشاركة ← طباعة ← «حفظ بتنسيق PDF» ثم شاركه",
-           "Ce site bloque l'ouverture automatique. Téléchargez le fichier et partagez-le, ou dans Chrome : "
-           "⋮ → Partager → Imprimer → « Enregistrer au format PDF », puis partagez-le")
+BLOCKED = ("هذا الموقع لا يسمح للبرامج بفتح صفحاته. اطبعها من متصفحك: في Chrome ⋮ ← مشاركة ← طباعة ← اختر طابعتك. "
+           "أو نزّل الملف من الموقع وشاركه",
+           "Ce site n'autorise pas l'ouverture automatique. Imprimez depuis votre navigateur : dans Chrome ⋮ → Partager → "
+           "Imprimer → choisissez votre imprimante. Ou téléchargez le fichier et partagez-le")
 
 
 def request(url, limit, want=lambda status, ctype: status == 200):
