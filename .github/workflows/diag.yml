@@ -1,0 +1,33 @@
+name: diag
+on:
+  push:
+    branches: [fix/link-pdf]
+jobs:
+  d:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r server/requirements.txt
+      - shell: python
+        run: |
+          import sys,time,os,subprocess,tempfile,urllib.request
+          sys.path.insert(0,'server')
+          import webpdf as w
+          U=["https://www.dzexams.com/ar/2ap/mathematiques/e3","https://www.dzexams.pro/data/26006/26006.pdf","https://example.com/","https://fr.wikipedia.org/wiki/Biskra"]
+          b=w.find_browser(); print(b)
+          for u in U:
+              try:
+                  r=urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"Mozilla/5.0 (compatible; WiFiPrint)"}),timeout=20); print("GET",u,r.status,r.headers.get("Content-Type"),r.geturl(),r.headers.get("Server"))
+              except Exception as e: print("GET",u,repr(e))
+              out=tempfile.mktemp(suffix=".pdf"); t=time.time()
+              try: w.link_to_pdf(u,out); print("PDF ok",u,round(time.time()-t,1),os.path.getsize(out),flush=True)
+              except Exception as e: print("PDF FAIL",u,round(time.time()-t,1),e,flush=True)
+              p=tempfile.mkdtemp()
+              for name,x in (("dom",["--dump-dom","--timeout=20000"]),):
+                  t=time.time()
+                  try:
+                      r=subprocess.run([b,"--headless=new","--disable-gpu","--no-first-run",f"--user-data-dir={p}","--enable-logging=stderr",*x,u],capture_output=True,timeout=60)
+                      print(name,r.returncode,round(time.time()-t,1),len(r.stdout),r.stdout[:300],r.stderr[-600:],flush=True)
+                  except subprocess.TimeoutExpired as e: print(name,"TIMEOUT",(e.stdout or b"")[:300],(e.stderr or b"")[-800:],flush=True)
