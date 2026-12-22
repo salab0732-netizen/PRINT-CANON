@@ -1,5 +1,6 @@
 python server/tests/fake_pc.py > pc.log 2>&1 &
 sleep 4
+for i in 1 2 3; do (cd android && gradle assembleDebug assembleDebugAndroidTest --no-daemon -q) && break; sleep 40; done
 adb logcat -c
 (cd android && gradle connectedDebugAndroidTest --no-daemon); r=$?
 echo "=== E2E"; adb logcat -d | grep -E " E2E |PrintCanon|AndroidRuntime" | tail -120

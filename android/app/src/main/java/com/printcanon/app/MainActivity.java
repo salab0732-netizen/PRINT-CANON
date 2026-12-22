@@ -46,6 +46,8 @@ public class MainActivity extends Activity {
 
     private static final int REQ_FILE = 1, REQ_SITE = 2;
     private boolean siteOpen = false;
+    private volatile byte[] siteFile;
+    private String siteName;
     private boolean pendingSite = false; // ملف جاء من متصفح الموقع وينتظر الصفحة
 
     private WebView web;
@@ -174,7 +176,7 @@ public class MainActivity extends Activity {
                 pendingSite = false;
                 pendingText = sharedText = null;
                 HashMap<String, String> o = new HashMap<>();
-                o.put("name", SiteActivity.fileName);
+                o.put("name", siteName);
                 o.put("url", SHARED_PATH + "site");
                 web.evaluateJavascript("printCanonShared([" + new JSONObject(o) + "])", null);
                 return;
@@ -207,7 +209,7 @@ public class MainActivity extends Activity {
         String path = url.getPath();
         if (path == null || !path.startsWith(SHARED_PATH) || base.isEmpty() || !url.toString().startsWith(base + SHARED_PATH)) return null;
         if (path.equals(SHARED_PATH + "site")) {
-            byte[] d = SiteActivity.file;
+            byte[] d = siteFile;
             return d == null ? null : new WebResourceResponse("application/octet-stream", null, new java.io.ByteArrayInputStream(d));
         }
         try {
@@ -640,6 +642,8 @@ public class MainActivity extends Activity {
             siteOpen = false;
             if (res != RESULT_OK || SiteActivity.file == null) return;
             pendingSite = true;
+            siteFile = SiteActivity.file;
+            siteName = SiteActivity.fileName;
             if (pageReady) deliverToPage();
             return;
         }
@@ -648,7 +652,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (isFinishing()) SiteActivity.file = null;
+        if (isFinishing() && siteFile != null && SiteActivity.file == siteFile) SiteActivity.file = null; // لا نمحو ملف نافذة أخرى
         super.onDestroy();
     }
 
