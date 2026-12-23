@@ -21,7 +21,23 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
       - uses: gradle/actions/setup-gradle@v4
-        with: {gradle-version: "8.9"}
+        with:
+          gradle-version: "8.9"
+          # احفظ المكتبات المحمّلة حتى في الفروع، كي لا يُعاد تحميلها من Maven Central في كل مرة.
+          cache-read-only: false
+      # حمّل المكتبات وابنِ التطبيق قبل تشغيل الهاتف الافتراضي.
+      # Maven Central يرد أحيانًا بـ 429 (طلبات كثيرة)، فنعيد المحاولة مع انتظار أطول كل مرة.
+      - name: Download libraries and build
+        working-directory: android
+        run: |
+          for i in 1 2 3 4 5; do
+            gradle assembleDebug assembleDebugAndroidTest --no-daemon -q \
+              -Dorg.gradle.internal.repository.max.retries=6 \
+              -Dorg.gradle.internal.repository.initial.backoff=3000 && exit 0
+            echo "::warning::Download failed (try $i), waiting $((i*45))s"
+            sleep $((i*45))
+          done
+          exit 1
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
