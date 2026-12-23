@@ -609,3 +609,184 @@ def test_start_log(monkeypatch):
     srv.log_start()
     with open(os.path.join(srv.DATA_DIR, "start.log"), encoding="utf-8") as f:
         assert " windows boot+" in f.read()
+
+
+def test_driver_abort_is_retried_then_explained():
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise OSError(995, "CreateDC")
+        return "dc"
+
+    assert srv.open_driver(flaky, wait=0) == "dc" and len(calls) == 3
+
+    def dead():
+        raise OSError(995, "CreateDC")
+
+    with pytest.raises(UserError):
+        srv.open_driver(dead, wait=0)
+
+    def other():
+        calls.append(1)
+        raise OSError(5, "CreateDC")
+
+    calls.clear()
+    with pytest.raises(OSError):
+        srv.open_driver(other, wait=0)
+    assert len(calls) == 1
+
+
+def test_preview_works_when_printer_is_off(monkeypatch):
+    def dead(*_a):
+        raise OSError(995, "CreateDC")
+
+    monkeypatch.setattr(srv, "IS_WINDOWS", True)
+    monkeypatch.setattr(srv, "make_dc", dead)
+    monkeypatch.setattr(srv, "device_caps", lambda p: {"papers": [{"id": 11, "name": "A5", "w": 148.0, "h": 210.0}]})
+    src = srv.Source.__new__(srv.Source)
+    src.sizes = [(5, 7)]
+    from PIL import Image
+    src.page = lambda i, dpi: Image.new("RGB", (500, 700), "red")
+    out = srv.preview_sheet(src, "Canon G3020 series", opts(paper=11), 0)
+    assert out["paper"] == "148.0 × 210.0" and out["image"].startswith("data:image/jpeg")
+
+
+# ------------------------------------------------ الطباعة المباشرة عبر الواي فاي
+import http.server  # noqa: E402
+import struct  # noqa: E402
+import threading  # noqa: E402
+
+import ipp  # noqa: E402
+
+
+def unpack(data, at, w, h, bpp):
+    """يفك ضغط صفحة PWG/URF: يرجع (البكسلات، نهاية الصفحة)."""
+    out = bytearray()
+    while len(out) < w * h * bpp:
+        rep, row = data[at] + 1, bytearray()
+        at += 1
+        while len(row) < w * bpp:
+            n = data[at]
+            at += 1
+            if n < 128:
+                row += data[at:at + bpp] * (n + 1)
+                at += bpp
+            else:
+                row += data[at:at + (257 - n) * bpp]
+                at += (257 - n) * bpp
+        assert len(row) == w * bpp
+        out += row * rep
+    return bytes(out), at
+
+
+@pytest.fixture
+def wifi_printer(monkeypatch, tmp_path):
+    """طابعة IPP وهمية تتكلم البروتوكول الحقيقي."""
+    state = {"formats": ["image/urf", "image/jpeg", "image/pwg-raster"], "state": 3, "reasons": ["none"], "jobs": [], "job": 9, "status": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            op, k = struct.unpack(">H", body[2:4])[0], ipp.KEYWORD
+            a = b""
+            status = 0
+            if op == ipp.GET_PRINTER:
+                a = b"\x04" + ipp._attr(ipp.NAME, "printer-make-and-model", "Canon G3020 series")
+                a += ipp._attr(ipp.URI, "printer-uuid", "urn:uuid:1234") + ipp._attr(ipp.ENUM, "printer-state", state["state"])
+                a += ipp._attr(k, "printer-state-reasons", *state["reasons"]) + ipp._attr(k, "print-color-mode-supported", "color", "monochrome")
+                a += ipp._attr(ipp.MIME, "document-format-supported", *state["formats"]) + ipp._attr(k, "urf-supported", "W8", "SRGB24", "RS300-600")
+                a += ipp._attr(k, "media-default", "iso_a4_210x297mm") + ipp._attr(k, "media-supported", "na_letter_8.5x11in", "custom_min_55x89mm")
+                a += ipp._attr(ipp.INT, "media-left-margin-supported", 0, 340) + ipp._attr(ipp.INT, "media-top-margin-supported", 300)
+                a += ipp._attr(ipp.RESOLUTION, "pwg-raster-document-resolution-supported", struct.pack(">iib", 300, 300, 3), struct.pack(">iib", 600, 600, 3))
+            elif op == ipp.PRINT_JOB:
+                status = state["status"]
+                state["jobs"].append(body)
+                a = b"\x02" + ipp._attr(ipp.INT, "job-id", 7)
+            else:
+                a = b"\x02" + ipp._attr(ipp.ENUM, "job-state", state["job"]) + ipp._attr(k, "job-state-reasons", "aborted-by-system")
+            out = struct.pack(">BBHI", 1, 1, status, 1) + a + b"\x03"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *_a):
+            pass
+
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    reg = ipp.Registry(str(tmp_path / "w.json"), lambda: [])
+    monkeypatch.setattr(srv, "wifi", reg)
+    reg.add(ipp.Printer("127.0.0.1", s.server_port))
+    state["reg"], state["server"] = reg, s
+    yield state
+    s.shutdown()
+    s.server_close()
+
+
+DIRECT = "Canon G3020 series (Wi-Fi)"
+
+
+def test_direct_print_needs_no_windows_driver(web, wifi_printer, monkeypatch):
+    monkeypatch.setattr(srv, "list_printers", lambda: ([PRINTER, DIRECT], PRINTER))
+    r = web.post("/upload", data=up(pdf())).get_json()
+    r = web.post("/print", data={"pin": "1234", "token": r["token"], "printer": DIRECT, "pages": "1-2", "copies": "2"}).get_json()
+    assert r["ok"] and r["printed"] == 4 and not web.jobs and len(wifi_printer["jobs"]) == 1
+    data = wifi_printer["jobs"][0]
+    at = data.index(b"RaS2") + 4
+    for _ in range(4):
+        w, h = struct.unpack(">II", data[at + 372:at + 380])
+        assert (w, h) == (2480, 3508) and data[at:at + 9] == b"PwgRaster"
+        _, at = unpack(data, at + 1796, w, h, 3)
+    assert at == len(data)
+
+
+def test_direct_urf_grey_pixels_are_exact(wifi_printer):
+    from PIL import Image
+
+    img = Image.effect_noise((300, 40), 90)
+    img.paste(255, (0, 10, 300, 30))
+    for page, head in ((ipp.urf_page, 32), (ipp.pwg_page, 1796)):
+        data = b"".join(page(img, 300, 4, "iso_a4_210x297mm"))
+        assert unpack(data, head, 300, 40, 1) == (img.tobytes(), len(data))
+    wifi_printer["formats"] = ["image/urf"]
+    p = wifi_printer["reg"].get(DIRECT)
+    p.attrs(fresh=True)
+    assert p.raster(False) == ("image/urf", 300, "L")
+    geo = p.geometry(opts())
+    assert round(geo.off_x * 25.4, 1) == 3.4 and [x["name"] for x in p.papers()] == ["A4", "Letter"]
+
+
+@pytest.mark.parametrize("change", [{"job": 8}, {"status": 0x040A}, {"state": 5, "reasons": ["media-empty-error"]}])
+def test_direct_failure_is_reported(web, wifi_printer, monkeypatch, change):
+    monkeypatch.setattr(srv, "list_printers", lambda: ([DIRECT], DIRECT))
+    wifi_printer.update(change)
+    r = web.post("/print", data=up(pdf(1), printer=DIRECT)).get_json()
+    assert not r["ok"] and (change.get("state") != 5 or ("ورق" in r["message"] and not wifi_printer["jobs"]))
+
+
+def test_direct_printer_off(web, wifi_printer, monkeypatch):
+    monkeypatch.setattr(srv, "list_printers", lambda: ([DIRECT], DIRECT))
+    wifi_printer["server"].shutdown()
+    wifi_printer["server"].server_close()
+    p = wifi_printer["reg"].get(DIRECT)
+    p._attrs = None
+    assert ipp.Registry(wifi_printer["reg"].path, lambda: []).names() == [DIRECT]  # تبقى محفوظة
+    t = web.post("/upload", data=up(pdf(1))).get_json()["token"]
+    assert web.post("/preview", data={"pin": "1234", "token": t, "printer": DIRECT}).get_json()["ok"]
+    r = web.post("/print", data={"pin": "1234", "token": t, "printer": DIRECT}).get_json()
+    assert not r["ok"] and "DIRECT" in r["message"]
+
+
+def test_mdns_reply():
+    name = b"\x05Canon\x04_ipp\x04_tcp\x05local\0"
+    svc = b"\x04_ipp\x04_tcp\x05local\0"
+
+    def rr(n, kind, body):
+        return n + struct.pack(">HHIH", kind, 1, 120, len(body)) + body
+
+    data = struct.pack(">6H", 0, 0x8400, 0, 3, 0, 0) + rr(svc, 12, name)
+    data += rr(name, 33, struct.pack(">HHH", 0, 0, 632) + b"\x01p\x05local\0") + rr(name, 16, b"\x0crp=ipp/print")
+    assert ipp.parse_mdns(data) == [(632, "ipp/print")]

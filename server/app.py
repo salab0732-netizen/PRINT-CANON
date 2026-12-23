@@ -19,6 +19,7 @@ from urllib.parse import urlencode, urlsplit
 
 from flask import Flask, jsonify, render_template, render_template_string, request
 
+import ipp
 import pins
 import weblink
 import webpdf
@@ -178,7 +179,17 @@ def too_large(_e):  # لا نقرأ النموذج هنا لأنه تجاوز ا
 
 
 # ---------------------------------------------------------------- الطابعات
+wifi = ipp.Registry(os.path.join(DATA_DIR, "wifi_printers.json"), lambda: local_ips())
+
+
 def list_printers():
+    """طابعات ويندوز ثم طابعات الواي فاي المباشرة."""
+    names, default = windows_printers()
+    direct = [n for n in wifi.names() if n not in names]
+    return names + direct, default or (direct[0] if direct else "")
+
+
+def windows_printers():
     if not IS_WINDOWS:
         return ["Canon LBP6030/6040/6018L (تجريبي)"], "Canon LBP6030/6040/6018L (تجريبي)"
     flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
@@ -186,7 +197,7 @@ def list_printers():
     try:
         default = win32print.GetDefaultPrinter() if names else ""
     except Exception:  # noqa: BLE001 — لا توجد طابعة افتراضية
-        default = names[0]
+        default = names[0] if names else ""
     for n in names:
         if PREFERRED_PRINTER_HINT in n:
             default = n
@@ -209,6 +220,11 @@ def clean_name(n):
 
 def device_caps(printer):
     out = {"papers": [], "bins": [], "duplex": True, "color": True}
+    if wifi.get(printer):
+        try:
+            return wifi.get(printer).caps()
+        except (ipp.Offline, OSError):  # مطفأة الآن: الأحجام المعتادة، والخطأ يظهر عند الطباعة
+            return dict(out, papers=[{"id": 9, "name": "A4", "w": 210.0, "h": 297.0}], duplex=False)
     if not IS_WINDOWS:
         out["papers"] = [{"id": 9, "name": "A4", "w": 210.0, "h": 297.0}]
         return out
@@ -363,7 +379,25 @@ def make_dc(printer, opts):
     if opts["tray"]:
         dm.DefaultSource = opts["tray"]
         dm.Fields |= DM_DEFAULTSOURCE
-    return win32ui.CreateDCFromHandle(win32gui.CreateDC("WINSPOOL", printer, dm))
+    return win32ui.CreateDCFromHandle(open_driver(lambda: win32gui.CreateDC("WINSPOOL", printer, dm)))
+
+
+ABORTED = 995  # ERROR_OPERATION_ABORTED: انقطع اتصال برنامج التشغيل بالطابعة
+
+
+def open_driver(create, tries=3, wait=1.0):
+    """يعيد المحاولة عند انقطاع اتصال برنامج التشغيل. آمن: لم يُرسل شيء للطابعة بعد."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            return create()
+        except Exception as e:  # noqa: BLE001
+            if not e.args or e.args[0] != ABORTED:
+                raise
+            if not left:
+                raise UserError("الطابعة لا تستجيب. تأكد أنها مشغّلة ومتصلة بالكمبيوتر ثم أعد المحاولة",
+                                "L'imprimante ne répond pas. Vérifiez qu'elle est allumée et reliée au PC, puis réessayez",
+                                503) from e
+            time.sleep(wait)
 
 
 def geometry(dc):
@@ -453,7 +487,52 @@ def print_job(src, printer, opts, title="Print Canon", dc_factory=make_dc, outpu
     return n_pages
 
 
+def draw_sheet(src, sheet, geo, opts, dpi, mode="RGB"):
+    """الورقة كاملة بهوامشها في صورة واحدة: للمعاينة وللطباعة المباشرة."""
+    from PIL import Image
+
+    canvas = Image.new(mode, (round(geo.paper_w * dpi), round(geo.paper_h * dpi)), "white")
+    for img, (x0, y0, x1, y1) in tiles(src, sheet, geo, opts, dpi):
+        w, h = max(1, round((x1 - x0) * dpi)), max(1, round((y1 - y0) * dpi))
+        canvas.paste(img.resize((w, h), Image.LANCZOS),
+                     (round((x0 + geo.off_x) * dpi), round((y0 + geo.off_y) * dpi)))
+    return canvas
+
+
+def print_direct(src, printer, opts, title="Print Canon"):
+    """طباعة مباشرة عبر الواي فاي، بلا برنامج تشغيل ويندوز."""
+    try:
+        printer.ready()
+    except (ipp.Offline, OSError):
+        printer = wifi.online(printer.label)
+        printer.ready()
+    geo = printer.geometry(opts)
+    fmt, dpi, mode = printer.raster(opts["color"])
+    sheets = plan(src.sizes, geo, opts)
+
+    def pages():
+        if opts["collate"] and len(sheets) > 1:
+            for _ in range(opts["copies"]):
+                for s in sheets:
+                    yield draw_sheet(src, s, geo, opts, dpi, mode)
+        else:
+            for s in sheets:
+                img = draw_sheet(src, s, geo, opts, dpi, mode)
+                for _ in range(opts["copies"]):
+                    yield img
+
+    return printer.send(pages(), fmt, dpi, opts, title)
+
+
 A4 = Geometry(200 / MM, 287 / MM, 210 / MM, 297 / MM, 5 / MM, 5 / MM)
+
+
+def fallback_geometry(printer, opts):
+    """مقاس الورق المختار بهوامش 5 مم، حين لا تستجيب الطابعة."""
+    for p in device_caps(printer)["papers"]:
+        if p["id"] == opts["paper"] and p["w"] > 20 and p["h"] > 20:
+            return Geometry((p["w"] - 10) / MM, (p["h"] - 10) / MM, p["w"] / MM, p["h"] / MM, 5 / MM, 5 / MM)
+    return A4
 
 
 def preview_sheet(src, printer, opts, number):
@@ -461,21 +540,27 @@ def preview_sheet(src, printer, opts, number):
     from PIL import Image
 
     geo = A4
-    if IS_WINDOWS:
-        dc = make_dc(printer, opts)
+    direct = wifi.get(printer)
+    if direct:
         try:
-            geo = geometry(dc)
-        finally:
-            dc.DeleteDC()
+            geo = direct.geometry(opts)
+        except (ipp.Offline, OSError):
+            pass
+    elif IS_WINDOWS:
+        try:
+            dc = make_dc(printer, opts)
+        except Exception:  # noqa: BLE001 — المعاينة لا تحتاج طابعة متصلة
+            geo = fallback_geometry(printer, opts)
+        else:
+            try:
+                geo = geometry(dc)
+            finally:
+                dc.DeleteDC()
     sheets = plan(src.sizes, geo, opts)
     number = max(0, min(number, len(sheets) - 1))
     sheet = sheets[number]
     dpi = 900 / max(geo.paper_w, geo.paper_h)
-    canvas = Image.new("RGB", (round(geo.paper_w * dpi), round(geo.paper_h * dpi)), "white")
-    for img, (x0, y0, x1, y1) in tiles(src, sheet, geo, opts, dpi):
-        w, h = max(1, round((x1 - x0) * dpi)), max(1, round((y1 - y0) * dpi))
-        canvas.paste(img.resize((w, h), Image.LANCZOS),
-                     (round((x0 + geo.off_x) * dpi), round((y0 + geo.off_y) * dpi)))
+    canvas = draw_sheet(src, sheet, geo, opts, dpi)
     if sheet.rotated:  # نعرضها معتدلة للقراءة
         canvas = canvas.transpose(Image.Transpose.ROTATE_270)
     buf = io.BytesIO()
@@ -670,6 +755,7 @@ class open_doc:
 # ---------------------------------------------------------------- الصفحة
 @app.get("/")
 def index():
+    wifi.refresh()
     printers, default = list_printers()
     return render_template("index.html", printers=printers, default=default,
                            need_pin=bool(read_pin()), version=APP_VERSION, max_mb=MAX_MB, pc_id=pc_id())
@@ -719,7 +805,9 @@ def do_print():
     try:
         with open_doc(token, opts["annots"]) as (src, name):
             opts = prepare(src, printer, opts)
-            if IS_WINDOWS:
+            if wifi.get(printer):
+                n = print_direct(src, wifi.get(printer), opts, title=name)
+            elif IS_WINDOWS:
                 n = print_job(src, printer, opts, title=name)
             else:
                 n = len(plan(src.sizes, A4, opts)) * opts["copies"]
@@ -1052,6 +1140,7 @@ def make_tray_icon():
 
 
 def run_server():
+    wifi.refresh(0)  # يبحث عن طابعات الواي فاي من البداية
     app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)
 
 
