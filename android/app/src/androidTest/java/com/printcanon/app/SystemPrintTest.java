@@ -149,6 +149,11 @@ public class SystemPrintTest {
         assertTrue(got, got.contains(".pdf"));
     }
 
+    /** يبحث في النص ولو كان على سطرين، بخلاف By.textContains. */
+    private static BySelector has(String s) {
+        return By.text(java.util.regex.Pattern.compile(".*" + java.util.regex.Pattern.quote(s) + ".*", java.util.regex.Pattern.DOTALL));
+    }
+
     /** «طابعاتي»: الوهمية مخفية، والحالة صحيحة، والمفضلة تنتقل إلى الأعلى وتبقى محفوظة. */
     @Test
     public void printerListIsTidy() throws Exception {
@@ -167,16 +172,16 @@ public class SystemPrintTest {
 
         c.startActivity(new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         find(By.text(java.util.regex.Pattern.compile("(?i)طابعاتي|Imprimantes")), 30000).click();
-        find(By.textContains("🟢"), 15000);
-        find(By.textContains("⚪"), 15000);
-        assertTrue(!device.hasObject(By.textContains("OneNote")));
+        find(has("🟢"), 15000);
+        find(has("⚪"), 15000);
+        assertTrue(!device.hasObject(has("OneNote")));
         device.executeShellCommand("screencap -p /data/local/tmp/list1.png");
 
         find(By.text("🖨 Canon LBP6030/6040/6018L"), 5000).getParent()
                 .findObject(By.desc(java.util.regex.Pattern.compile("إضافة إلى المفضلة|Ajouter aux favorites"))).click();
-        find(By.textContains("★ "), 5000);
+        find(has("★ "), 5000);
         find(By.checkable(true), 5000).click();
-        find(By.textContains("OneNote"), 5000);
+        find(has("OneNote"), 5000);
         device.executeShellCommand("screencap -p /data/local/tmp/list2.png");
         assertTrue(Computers.parse(prefs.getString("pcs", "")).byId("home").favs.contains("Canon LBP6030/6040/6018L"));
         prefs.edit().remove("showAll").commit();
