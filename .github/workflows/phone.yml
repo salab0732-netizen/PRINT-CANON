@@ -45,3 +45,9 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: bash .github/phone_test.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: list*.png
+          if-no-files-found: ignore

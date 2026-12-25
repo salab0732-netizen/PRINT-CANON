@@ -148,4 +148,38 @@ public class SystemPrintTest {
         Log.i("E2E", "PREVIEWED " + got);
         assertTrue(got, got.contains(".pdf"));
     }
+
+    /** «طابعاتي»: الوهمية مخفية، والحالة صحيحة، والمفضلة تنتقل إلى الأعلى وتبقى محفوظة. */
+    @Test
+    public void printerListIsTidy() throws Exception {
+        Context c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        savePc(c);
+        android.content.SharedPreferences prefs = c.getSharedPreferences("cfg", Context.MODE_PRIVATE);
+        Computers all = Computers.parse(prefs.getString("pcs", ""));
+        Computers.Pc home = new Computers.Pc();
+        home.id = "home";
+        home.host = "DESKTOP-GD07CS9";
+        home.ips.add("10.0.2.77");
+        for (String n : new String[]{"OneNote (Desktop)", "Microsoft Print to PDF", "Fax", "Canon LBP6030/6040/6018L"})
+            home.printers.add(new Computers.Printer(n, ""));
+        all.list.add(home);
+        prefs.edit().putString("pcs", all.json()).remove("showAll").commit();
+
+        c.startActivity(new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+        find(By.text(java.util.regex.Pattern.compile("(?i)طابعاتي|Imprimantes")), 30000).click();
+        find(By.textContains("🟢"), 15000);
+        find(By.textContains("⚪"), 15000);
+        assertTrue(!device.hasObject(By.textContains("OneNote")));
+        device.executeShellCommand("screencap -p /data/local/tmp/list1.png");
+
+        find(By.text("🖨 Canon LBP6030/6040/6018L"), 5000).getParent()
+                .findObject(By.desc(java.util.regex.Pattern.compile("إضافة إلى المفضلة|Ajouter aux favorites"))).click();
+        find(By.textContains("★ "), 5000);
+        find(By.checkable(true), 5000).click();
+        find(By.textContains("OneNote"), 5000);
+        device.executeShellCommand("screencap -p /data/local/tmp/list2.png");
+        assertTrue(Computers.parse(prefs.getString("pcs", "")).byId("home").favs.contains("Canon LBP6030/6040/6018L"));
+        prefs.edit().remove("showAll").commit();
+        device.pressBack();
+    }
 }

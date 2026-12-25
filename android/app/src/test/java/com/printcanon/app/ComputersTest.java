@@ -1,6 +1,7 @@
 package com.printcanon.app;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -128,6 +129,28 @@ public class ComputersTest {
         assertEquals("المكتب", office.title());
         assertEquals("ملوّنة", office.printers.get(0).title());
         assertEquals("192.168.1.77", office.ips.get(0));
+    }
+
+    @Test
+    public void hidesOnlyVirtualPrinters() {
+        for (String n : new String[]{"OneNote (Desktop)", "OneNote (version de bureau) – Protégé", "OneNote for Windows 10",
+                "Microsoft Print to PDF", "Microsoft Print to PDF (Copie 1)", "Generic / Text Only", "Fax"})
+            assertTrue(n, office.hides(new Computers.Printer(n, "")));
+        for (String n : new String[]{"Canon LBP6030/6040/6018L", "Canon G3020 series (Copie 1)", "Canon G3020 (Wi-Fi)",
+                "Brother FAX-2840", "HP LaserJet Fax"})
+            assertFalse(n, office.hides(new Computers.Printer(n, "")));
+        assertFalse(office.hides(new Computers.Printer("Fax", "فاكس المكتب")));
+        office.favs.add("Fax");
+        assertFalse(office.hides(new Computers.Printer("Fax", "")));
+    }
+
+    @Test
+    public void favouriteSurvivesSavingAndScanningAgain() {
+        office.favs.add("HP");
+        all.add(pc("aaa", "8765", "192.168.1.77"));
+        Computers.Pc p = Computers.parse(all.json()).byId("aaa");
+        assertTrue(p.favs.contains("HP"));
+        assertTrue(Computers.parse("[{\"id\":\"x\"}]").byId("x").favs.isEmpty()); // محفوظ من إصدار أقدم
     }
 
     @Test

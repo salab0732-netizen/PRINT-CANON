@@ -6,11 +6,15 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -20,8 +24,10 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -41,6 +47,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class MainActivity extends Activity {
 
@@ -356,32 +363,150 @@ public class MainActivity extends Activity {
         connect(p);
     }
 
-    /** كل طابعات كل الأجهزة في قائمة واحدة. */
+    /** «طابعاتي»: المفضلة أولًا، ثم طابعات كل كمبيوتر تحت اسمه وحالته الآن. */
     private void showPrinters() {
         if (pcs.list.isEmpty()) {
             addComputer();
             return;
         }
-        final List<Computers.Pc> owners = new ArrayList<>();
-        final List<String> names = new ArrayList<>(), titles = new ArrayList<>();
-        for (Computers.Pc p : pcs.list) {
-            for (Computers.Printer x : p.printers) {
-                owners.add(p);
-                names.add(x.name);
-                titles.add("🖨 " + x.title() + "\n" + p.title());
-            }
-            if (p.printers.isEmpty()) { // لم يُفتح بعد
-                owners.add(p);
-                names.add(null);
-                titles.add("💻 " + p.title());
-            }
-        }
-        new AlertDialog.Builder(this)
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        final AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle(t("طابعاتي", "Mes imprimantes"))
-                .setItems(titles.toArray(new String[0]), (d, i) -> choose(owners.get(i), names.get(i)))
+                .setView(scroll)
                 .setNeutralButton(t("إضافة كمبيوتر", "Ajouter un PC"), (d, w) -> addComputer())
                 .setNegativeButton(t("إلغاء", "Annuler"), null)
-                .show();
+                .create();
+        final Map<Computers.Pc, Boolean> online = new HashMap<>(); // غير موجود = جارٍ الفحص
+        fillPrinters(box, dlg, online);
+        dlg.show();
+        for (final Computers.Pc p : pcs.list) {
+            Computers one = new Computers(); // نسخة للخيط الآخر
+            one.list.add(p);
+            final Computers.Pc copy = Computers.parse(one.json()).list.get(0);
+            new Thread(() -> {
+                final boolean ok = Computers.find(Collections.singletonList(copy), copy) != null;
+                runOnUiThread(() -> {
+                    online.put(p, ok);
+                    if (dlg.isShowing()) fillPrinters(box, dlg, online);
+                });
+            }).start();
+        }
+    }
+
+    private void fillPrinters(LinearLayout box, AlertDialog dlg, Map<Computers.Pc, Boolean> online) {
+        box.removeAllViews();
+        final boolean all = prefs.getBoolean("showAll", false);
+        final Runnable refill = () -> fillPrinters(box, dlg, online);
+        boolean title = false;
+        for (Computers.Pc p : pcs.list) {
+            for (Computers.Printer x : p.printers) {
+                if (!p.favs.contains(x.name)) continue;
+                if (!title) header(box, t("★ المفضلة", "★ Favorites"));
+                title = true;
+                printerRow(box, dlg, p, x, x.title() + "\n" + p.title() + " · " + status(online.get(p)), refill);
+            }
+        }
+        int hidden = 0;
+        for (final Computers.Pc p : pcs.list) {
+            LinearLayout h = header(box, "💻 " + p.title() + "\n" + status(online.get(p)));
+            icon(h, "✎", t("تغيير الاسم", "Renommer"), v -> {
+                dlg.dismiss();
+                editComputer(p);
+            });
+            for (Computers.Printer x : p.printers) {
+                if (p.favs.contains(x.name)) continue; // ظهرت في الأعلى
+                if (p.hides(x)) {
+                    hidden++;
+                    if (!all) continue;
+                }
+                printerRow(box, dlg, p, x, "🖨 " + x.title(), refill);
+            }
+            if (p.printers.isEmpty()) // لم يُفتح بعد
+                row(box, t("اضغط للاتصال وعرض الطابعات", "Touchez pour se connecter et voir les imprimantes"), v -> {
+                    dlg.dismiss();
+                    choose(p, null);
+                });
+        }
+        if (hidden == 0) return;
+        CheckBox c = new CheckBox(this);
+        c.setText(t("إظهار الكل (الوهمية: ", "Tout afficher (virtuelles : ") + hidden + ")");
+        c.setChecked(all);
+        c.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean("showAll", on).apply();
+            box.post(refill);
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        lp.setMargins(dp(16), dp(8), dp(16), 0);
+        box.addView(c, lp);
+    }
+
+    private static String status(Boolean online) {
+        return online == null ? t("… جارٍ الفحص", "… Vérification")
+                : online ? t("🟢 متصل", "🟢 Connecté") : t("⚪ غير متصل", "⚪ Hors ligne");
+    }
+
+    private int dp(int n) {
+        return (int) (n * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout header(LinearLayout box, String text) {
+        LinearLayout r = row(box, text, null);
+        r.setBackgroundColor(0x14000000);
+        ((TextView) r.getChildAt(0)).setTypeface(Typeface.DEFAULT_BOLD);
+        return r;
+    }
+
+    private void printerRow(LinearLayout box, AlertDialog dlg, Computers.Pc p, Computers.Printer x, String text, Runnable refill) {
+        LinearLayout r = row(box, text, v -> {
+            dlg.dismiss();
+            choose(p, x.name);
+        });
+        final boolean fav = p.favs.contains(x.name);
+        icon(r, fav ? "★" : "☆", fav ? t("إزالة من المفضلة", "Retirer des favorites") : t("إضافة إلى المفضلة", "Ajouter aux favorites"), v -> {
+            if (fav) p.favs.remove(x.name);
+            else p.favs.add(x.name);
+            saveComputers();
+            refill.run();
+        });
+    }
+
+    private LinearLayout row(LinearLayout box, String text, View.OnClickListener click) {
+        LinearLayout r = new LinearLayout(this);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextSize(16);
+        v.setTextColor(0xFF202124);
+        v.setMinHeight(dp(48));
+        v.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        v.setPadding(dp(24), dp(6), dp(8), dp(6));
+        if (click != null) touchable(v, click);
+        r.addView(v, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        box.addView(r);
+        return r;
+    }
+
+    private void icon(LinearLayout r, String text, String what, View.OnClickListener click) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextSize(22);
+        v.setTextColor(0xFF1A56A8);
+        v.setGravity(Gravity.CENTER);
+        v.setContentDescription(what);
+        touchable(v, click);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        lp.setMarginEnd(dp(8));
+        r.addView(v, lp);
+    }
+
+    private void touchable(View v, View.OnClickListener click) {
+        TypedValue bg = new TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, bg, true);
+        v.setBackgroundResource(bg.resourceId);
+        v.setOnClickListener(click);
     }
 
     private void showComputers() {

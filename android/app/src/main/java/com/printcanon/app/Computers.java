@@ -19,6 +19,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /** أجهزة الكمبيوتر المحفوظة وطابعاتها، والبحث عن الجهاز المتاح الآن. بلا أي اعتماد على أندرويد. */
 class Computers {
@@ -34,12 +35,28 @@ class Computers {
         String title() {
             return label.isEmpty() ? name : label;
         }
+
+        /** طابعات ويندوز التي لا تُخرج ورقة. المطابقة ضيقة كي لا تختفي طابعة حقيقية مثل Brother FAX-2840. */
+        boolean isVirtual() {
+            return VIRTUAL.matcher(name.trim()).matches();
+        }
     }
+
+    private static final Pattern VIRTUAL = Pattern.compile(
+            "(.*\\bOneNote\\b.*|Microsoft Print to PDF|Microsoft XPS Document Writer|Fax|Generic / Text Only|Adobe PDF"
+                    + "|Foxit .*PDF.*Printer|CutePDF Writer|PDFCreator|doPDF.*|PDF24.*)( \\([^()]*\\))?",
+            Pattern.CASE_INSENSITIVE);
 
     static class Pc {
         String id = "", name = "", host = "", pin = "", port = "8765"; // host: اسم الجهاز في ويندوز
         final List<String> ips = new ArrayList<>();
         final List<Printer> printers = new ArrayList<>();
+        final Set<String> favs = new LinkedHashSet<>(); // أسماء الطابعات المفضلة، منفصلة لأن قائمة الطابعات تُستبدل عند كل اتصال
+
+        /** الوهمية تُخفى، إلا إن فضّلها المستخدم أو أعطاها اسمًا. */
+        boolean hides(Printer x) {
+            return x.isVirtual() && x.label.isEmpty() && !favs.contains(x.name);
+        }
 
         String title() {
             if (!name.isEmpty()) return name;
@@ -82,6 +99,8 @@ class Computers {
                 JSONArray ips = o.optJSONArray("ips");
                 for (int k = 0; ips != null && k < ips.length(); k++) p.ips.add(ips.getString(k));
                 p.printers.addAll(parsePrinters(o.optJSONArray("printers")));
+                JSONArray favs = o.optJSONArray("favs");
+                for (int k = 0; favs != null && k < favs.length(); k++) p.favs.add(favs.getString(k));
                 c.list.add(p);
             }
         } catch (JSONException ignored) {
@@ -105,7 +124,8 @@ class Computers {
                 JSONArray pr = new JSONArray();
                 for (Printer x : p.printers) pr.put(new JSONObject().put("name", x.name).put("label", x.label));
                 a.put(new JSONObject().put("id", p.id).put("name", p.name).put("host", p.host).put("pin", p.pin)
-                        .put("port", p.port).put("ips", new JSONArray(p.ips)).put("printers", pr));
+                        .put("port", p.port).put("ips", new JSONArray(p.ips)).put("printers", pr)
+                        .put("favs", new JSONArray(p.favs)));
             }
         } catch (JSONException ignored) {
         }

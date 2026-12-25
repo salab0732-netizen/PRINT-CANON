@@ -7,4 +7,5 @@ echo "=== E2E"; adb logcat -d | grep -E " E2E |PrintCanon|AndroidRuntime|TestRun
 echo "=== CRASH"; adb logcat -b crash -d | tail -60; adb logcat -d | grep -E "ActivityManager.*(crash|died|kill)|lowmemory|F libc|chromium.*(ERROR|FATAL)" | tail -20
 echo "=== PC"; grep -E "PRINT|Traceback|Error" pc.log
 adb exec-out screencap -p | wc -c
+adb pull /data/local/tmp/list1.png . ; adb pull /data/local/tmp/list2.png .
 exit $r
