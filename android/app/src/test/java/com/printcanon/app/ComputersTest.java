@@ -135,13 +135,25 @@ public class ComputersTest {
     public void hidesOnlyVirtualPrinters() {
         for (String n : new String[]{"OneNote (Desktop)", "OneNote (version de bureau) – Protégé", "OneNote for Windows 10",
                 "Microsoft Print to PDF", "Microsoft Print to PDF (Copie 1)", "Generic / Text Only", "Fax"})
-            assertTrue(n, office.hides(new Computers.Printer(n, "")));
+            assertTrue(n, new Computers.Printer(n, "").isVirtual());
         for (String n : new String[]{"Canon LBP6030/6040/6018L", "Canon G3020 series (Copie 1)", "Canon G3020 (Wi-Fi)",
                 "Brother FAX-2840", "HP LaserJet Fax"})
-            assertFalse(n, office.hides(new Computers.Printer(n, "")));
-        assertFalse(office.hides(new Computers.Printer("Fax", "فاكس المكتب")));
-        office.favs.add("Fax");
-        assertFalse(office.hides(new Computers.Printer("Fax", "")));
+            assertFalse(n, new Computers.Printer(n, "").isVirtual());
+        office.printers.add(new Computers.Printer("Fax", "فاكس"));
+        office.printers.add(new Computers.Printer("HP", ""));
+        assertEquals(1, Computers.parse(all.json()).byId("aaa").printers.size());
+    }
+
+    @Test
+    public void reinstalledPcIsNotAddedTwice() {
+        office.host = "OFFICE";
+        Computers.Pc again = pc("ccc", "8765", "127.0.0.1");
+        again.host = "OFFICE";
+        assertSame(office, all.add(again));
+        assertEquals("ccc", office.id);
+        Computers.Pc other = pc("ddd", "8765", "10.0.0.5");
+        other.host = "OFFICE";
+        assertSame(other, all.add(other));
     }
 
     @Test

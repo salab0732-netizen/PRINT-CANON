@@ -170,6 +170,7 @@ PRINTER = "T"
 def web(monkeypatch):
     jobs = []
     monkeypatch.setattr(srv, "list_printers", lambda: ([PRINTER], PRINTER))
+    monkeypatch.setattr(srv, "windows_printers", lambda: ([PRINTER], PRINTER))
     monkeypatch.setattr(srv, "read_pin", lambda: "1234")
     monkeypatch.setattr(srv, "IS_WINDOWS", True)
     monkeypatch.setattr(srv, "device_caps", lambda p: {"papers": [], "bins": [], "duplex": False, "color": False})
@@ -183,6 +184,43 @@ def web(monkeypatch):
     c = srv.app.test_client()
     c.jobs = jobs
     return c
+
+
+G, COPY1 = "Canon G3020 series", "Canon G3020 series (Copie 1)"
+
+
+@pytest.mark.parametrize("state,shown", [
+    ({G: (True, "USB001"), COPY1: (False, "USB002")}, {G: G}),
+    ({G: (False, "USB001"), COPY1: (True, "USB002")}, {G: COPY1}),  # أُعيد وصلها على منفذ آخر
+    ({G: (True, "USB001"), COPY1: (True, "WSD-1")}, {G: G}),
+    ({G: (False, ""), COPY1: (False, "")}, {G: G}),
+    ({G: (True, "USB001"), COPY1: (True, "USB002")}, {G: G, COPY1: COPY1}),  # طابعتان حقيقيتان
+])
+def test_added_again_printer_is_shown_once(monkeypatch, state, shown):
+    monkeypatch.setattr(srv, "queue_state", state.get)
+    assert srv.printer_queues([COPY1, G]) == shown
+
+
+def test_virtual_printers_never_listed(monkeypatch):
+    real = ["Canon LBP6030/6040/6018L", "Brother FAX-2840"]
+    virtual = ["OneNote (Desktop)", "OneNote (version de bureau) – Protégé", "OneNote for Windows 10",
+               "Microsoft Print to PDF", "Generic / Text Only", "Fax", "Fax (Copie 1)"]
+    monkeypatch.setattr(srv, "windows_printers", lambda: (virtual + real, "Fax"))
+    monkeypatch.setattr(srv.wifi, "items", {})
+    assert srv.list_printers() == (real, real[0])
+
+
+def test_print_goes_to_connected_copy(monkeypatch):
+    used = []
+    monkeypatch.setattr(srv, "windows_printers", lambda: ([G, COPY1], G))
+    monkeypatch.setattr(srv, "queue_state", {G: (False, "USB001"), COPY1: (True, "USB002")}.get)
+    monkeypatch.setattr(srv.wifi, "items", {})
+    for sent in (G, COPY1, ""):
+        with srv.app.test_request_context(method="POST", data={"printer": sent}):
+            used.append(srv.pick_printer())
+    assert used == [COPY1] * 3
+    with srv.app.test_request_context(method="POST", data={"printer": "Fax"}), pytest.raises(UserError):
+        srv.pick_printer()
 
 
 def up(data, name="a.pdf", **kw):
@@ -251,7 +289,7 @@ def test_pin_created_once(monkeypatch):
 
 
 # ------------------------------------------------ طباعة حقيقية إلى ملف PDF عبر ويندوز
-@pytest.mark.skipif(not srv.IS_WINDOWS or "Microsoft Print to PDF" not in srv.list_printers()[0],
+@pytest.mark.skipif(not srv.IS_WINDOWS or "Microsoft Print to PDF" not in srv.windows_printers()[0],
                     reason="يحتاج Microsoft Print to PDF")
 @pytest.mark.parametrize("kw,pages", [
     ({}, 3), ({"copies": 2, "collate": 0, "pages": "1-2"}, 4), ({"nup": 2, "mode": "multiple"}, 2),

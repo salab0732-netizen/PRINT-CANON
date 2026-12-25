@@ -168,7 +168,7 @@ public class SystemPrintTest {
         for (String n : new String[]{"OneNote (Desktop)", "Microsoft Print to PDF", "Fax", "Canon LBP6030/6040/6018L"})
             home.printers.add(new Computers.Printer(n, ""));
         all.list.add(home);
-        prefs.edit().putString("pcs", all.json()).remove("showAll").commit();
+        prefs.edit().putString("pcs", all.json()).commit();
 
         c.startActivity(new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         find(By.text(java.util.regex.Pattern.compile("(?i)طابعاتي|Imprimantes")), 30000).click();
@@ -180,11 +180,8 @@ public class SystemPrintTest {
         find(By.text("🖨 Canon LBP6030/6040/6018L"), 5000).getParent()
                 .findObject(By.desc(java.util.regex.Pattern.compile("إضافة إلى المفضلة|Ajouter aux favorites"))).click();
         find(has("★ "), 5000);
-        find(By.checkable(true), 5000).click();
-        find(has("OneNote"), 5000);
         device.executeShellCommand("screencap -p /data/local/tmp/list2.png");
         assertTrue(Computers.parse(prefs.getString("pcs", "")).byId("home").favs.contains("Canon LBP6030/6040/6018L"));
-        prefs.edit().remove("showAll").commit();
         device.pressBack();
     }
 }

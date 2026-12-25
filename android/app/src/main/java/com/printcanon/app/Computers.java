@@ -10,6 +10,7 @@ import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -52,11 +53,6 @@ class Computers {
         final List<String> ips = new ArrayList<>();
         final List<Printer> printers = new ArrayList<>();
         final Set<String> favs = new LinkedHashSet<>(); // أسماء الطابعات المفضلة، منفصلة لأن قائمة الطابعات تُستبدل عند كل اتصال
-
-        /** الوهمية تُخفى، إلا إن فضّلها المستخدم أو أعطاها اسمًا. */
-        boolean hides(Printer x) {
-            return x.isVirtual() && x.label.isEmpty() && !favs.contains(x.name);
-        }
 
         String title() {
             if (!name.isEmpty()) return name;
@@ -112,7 +108,9 @@ class Computers {
         List<Printer> out = new ArrayList<>();
         for (int k = 0; a != null && k < a.length() && k < 50; k++) {
             JSONObject o = a.optJSONObject(k);
-            if (o != null && !o.optString("name").isEmpty()) out.add(new Printer(o.optString("name"), o.optString("label")));
+            if (o == null || o.optString("name").isEmpty()) continue;
+            Printer x = new Printer(o.optString("name"), o.optString("label"));
+            if (!x.isVirtual()) out.add(x); // لا تظهر أبدًا، لا هنا ولا في نافذة الطباعة في أندرويد
         }
         return out;
     }
@@ -144,6 +142,8 @@ class Computers {
         for (Pc p : list) { // مضاف يدويًا قبل معرفة معرّفه
             if (old != null) break;
             if (p.id.isEmpty() && p.port.equals(n.port) && p.ips.equals(n.ips)) old = p;
+            // الجهاز نفسه بمعرّف جديد بعد إعادة تثبيت البرنامج: الاسم نفسه وعنوان مشترك
+            else if (!n.host.isEmpty() && p.host.equalsIgnoreCase(n.host) && !Collections.disjoint(p.ips, n.ips)) old = p;
         }
         if (old == null) {
             list.add(n);

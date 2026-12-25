@@ -6,6 +6,7 @@ import base64
 import hashlib
 import io
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -185,8 +186,64 @@ wifi = ipp.Registry(os.path.join(DATA_DIR, "wifi_printers.json"), lambda: local_
 def list_printers():
     """طابعات ويندوز ثم طابعات الواي فاي المباشرة."""
     names, default = windows_printers()
-    direct = [n for n in wifi.names() if n not in names]
-    return names + direct, default or (direct[0] if direct else "")
+    shown = list(printer_queues(names, default))
+    direct = [n for n in wifi.names() if n not in shown]
+    if default not in shown:
+        default = base_name(default) if base_name(default) in shown else (shown + direct + [""])[0]
+    return shown + direct, default
+
+
+# طابعات لا تُخرج ورقة، ولا تظهر أبدًا. المطابقة ضيقة كي لا تختفي طابعة حقيقية مثل Brother FAX-2840
+VIRTUAL = re.compile(r"(.*\bOneNote\b.*|Microsoft Print to PDF|Microsoft XPS Document Writer|Fax|Generic / Text Only|Adobe PDF"
+                     r"|Foxit .*PDF.*Printer|CutePDF Writer|PDFCreator|doPDF.*|PDF24.*)( \([^()]*\))?", re.I)
+COPY = re.compile(r"( \((copie|copy|نسخة) ?\d*\))+$", re.I)
+
+
+def base_name(name):
+    """Canon G3020 series (Copie 1) -> Canon G3020 series"""
+    return COPY.sub("", name)
+
+
+def queue_state(name):
+    """(متصلة الآن، المنفذ) كما يراها ويندوز."""
+    try:
+        handle = win32print.OpenPrinter(name)
+        try:
+            info = win32print.GetPrinter(handle, 2)
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception:  # noqa: BLE001
+        return False, ""
+    off = info["Attributes"] & 0x400 or info["Status"] & (0x80 | 0x1000)  # WORK_OFFLINE، OFFLINE، NOT_AVAILABLE
+    return not off, info["pPortName"] or ""
+
+
+def printer_queues(names, default=""):
+    """{الاسم الظاهر: الاسم في ويندوز}. يضيف ويندوز «(Copie 1)» حين تُضاف طابعة موجودة: تظهر مرة واحدة، ويُطبع على النسخة المتصلة."""
+    groups, out = {}, {}
+    for n in names:
+        if not VIRTUAL.fullmatch(n.strip()):
+            groups.setdefault(base_name(n), []).append(n)
+    for base, same in groups.items():
+        if len(same) == 1:
+            out[base] = same[0]
+            continue
+        state = {n: queue_state(n) for n in same}
+        live = [n for n in same if state[n][0]]
+        usb = {state[n][1]: n for n in reversed(live) if state[n][1].upper().startswith("USB")}
+        if len(usb) > 1:  # موصولتان معًا على منفذين: طابعتان حقيقيتان من النوع نفسه
+            out.update((n, n) for n in same if n in usb.values())
+            continue
+        pool = live or same
+        out[base] = next((n for n in (default, base) if n in pool), pool[0])
+    return out
+
+
+def real_queue(name):
+    """اسم ويندوز الفعلي للطابعة الظاهرة."""
+    if wifi.get(name):
+        return name
+    return printer_queues(*windows_printers()).get(name, name)
 
 
 def windows_printers():
@@ -209,8 +266,10 @@ def pick_printer():
     printers, default = list_printers()
     printer = request.form.get("printer") or default
     if printer not in printers:
+        printer = base_name(printer)  # اسم محفوظ في الهاتف من إصدار أقدم
+    if printer not in printers:
         raise UserError("الطابعة غير موجودة", "Imprimante introuvable")
-    return printer
+    return real_queue(printer)
 
 
 def clean_name(n):
@@ -764,7 +823,7 @@ def index():
 @app.get("/caps")
 def caps():
     """قدرات الطابعة: أحجام الورق، الأدراج، الوجهان، الألوان."""
-    return jsonify(device_caps(request.args.get("printer", "")))
+    return jsonify(device_caps(real_queue(request.args.get("printer", ""))))
 
 
 @app.post("/upload")

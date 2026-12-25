@@ -24,7 +24,6 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -398,7 +397,6 @@ public class MainActivity extends Activity {
 
     private void fillPrinters(LinearLayout box, AlertDialog dlg, Map<Computers.Pc, Boolean> online) {
         box.removeAllViews();
-        final boolean all = prefs.getBoolean("showAll", false);
         final Runnable refill = () -> fillPrinters(box, dlg, online);
         boolean title = false;
         for (Computers.Pc p : pcs.list) {
@@ -409,7 +407,6 @@ public class MainActivity extends Activity {
                 printerRow(box, dlg, p, x, x.title() + "\n" + p.title() + " · " + status(online.get(p)), refill);
             }
         }
-        int hidden = 0;
         for (final Computers.Pc p : pcs.list) {
             LinearLayout h = header(box, "💻 " + p.title() + "\n" + status(online.get(p)));
             icon(h, "✎", t("تغيير الاسم", "Renommer"), v -> {
@@ -418,10 +415,6 @@ public class MainActivity extends Activity {
             });
             for (Computers.Printer x : p.printers) {
                 if (p.favs.contains(x.name)) continue; // ظهرت في الأعلى
-                if (p.hides(x)) {
-                    hidden++;
-                    if (!all) continue;
-                }
                 printerRow(box, dlg, p, x, "🖨 " + x.title(), refill);
             }
             if (p.printers.isEmpty()) // لم يُفتح بعد
@@ -430,17 +423,6 @@ public class MainActivity extends Activity {
                     choose(p, null);
                 });
         }
-        if (hidden == 0) return;
-        CheckBox c = new CheckBox(this);
-        c.setText(t("إظهار الكل (الوهمية: ", "Tout afficher (virtuelles : ") + hidden + ")");
-        c.setChecked(all);
-        c.setOnCheckedChangeListener((v, on) -> {
-            prefs.edit().putBoolean("showAll", on).apply();
-            box.post(refill);
-        });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        lp.setMargins(dp(16), dp(8), dp(16), 0);
-        box.addView(c, lp);
     }
 
     private static String status(Boolean online) {
