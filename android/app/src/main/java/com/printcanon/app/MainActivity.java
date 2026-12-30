@@ -50,7 +50,7 @@ import java.util.Map;
 
 public class MainActivity extends Activity {
 
-    private static final int REQ_FILE = 1, REQ_SITE = 2;
+    private static final int REQ_FILE = 1, REQ_SITE = 2, REQ_DIRECT = 3;
     private boolean siteOpen = false;
     private volatile byte[] siteFile;
     private String siteName;
@@ -75,7 +75,8 @@ public class MainActivity extends Activity {
     private String wantedPrinter; // اختيرت من «طابعاتي»
     private int search = 0;
     private boolean pageReady = false; // صفحة الطباعة مفتوحة وتستقبل الأوامر
-    private static final String RETRY = "printcanon://retry";
+    private static final String RETRY = "printcanon://retry", OPEN_FILE = "printcanon://file", OPEN_LINK = "printcanon://link";
+    private Ipp.Printer direct; // الطابعة المتصلة الآن بلا كمبيوتر، أو null
 
     /** النص حسب لغة الهاتف: فرنسي، وإلا عربي. */
     private static String t(String ar, String fr) {
@@ -100,8 +101,10 @@ public class MainActivity extends Activity {
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, String url) {
-                if (!RETRY.equals(url)) return false;
-                connect(null);
+                if (RETRY.equals(url)) connect(null);
+                else if (OPEN_FILE.equals(url)) pickDirect();
+                else if (OPEN_LINK.equals(url)) askLink();
+                else return false;
                 return true;
             }
 
@@ -152,8 +155,7 @@ public class MainActivity extends Activity {
             checkUpdate(false);
         }
         loadComputers();
-        if (pcs.list.isEmpty()) addComputer();
-        else connect(null); // الملفات المشتركة تُسلَّم في onPageFinished
+        connect(null); // الملفات المشتركة تُسلَّم في onPageFinished
     }
 
     // ------------------------------------------------------------ الربط بصفحة الطباعة
@@ -316,16 +318,35 @@ public class MainActivity extends Activity {
     /** يتصل بالجهاز only، أو (null) بآخر جهاز استُعمل إن كان متاحًا وإلا بأي جهاز محفوظ متاح. */
     private void connect(final Computers.Pc only) {
         final int my = ++search;
+        direct = null;
+        if (only != null) prefs.edit().remove("useDirect").apply(); // اختار كمبيوترًا
+        final String useDirect = only != null ? "" : prefs.getString("useDirect", "");
         base = "";
         pageReady = false;
         setTitle(only != null ? only.title() : "Print Canon");
-        message(t("جارٍ البحث عن الكمبيوتر…", "Recherche de l'ordinateur…"), only != null ? android.text.TextUtils.htmlEncode(only.title()) : "", "");
+        message(only != null ? t("جارٍ البحث عن الكمبيوتر…", "Recherche de l'ordinateur…") : t("جارٍ البحث عن الطابعة…", "Recherche de l'imprimante…"), only != null ? android.text.TextUtils.htmlEncode(only.title()) : "", "");
         final List<Computers.Pc> list = only != null ? Collections.singletonList(only) : new ArrayList<>(pcs.list);
         final Computers.Pc prefer = only != null ? only : current;
         new Thread(() -> {
-            final Computers.Found f = Computers.find(list, prefer);
+            // المختارة مباشرة أولًا، ثم الكمبيوتر، ثم أي طابعة على الواي فاي بلا كمبيوتر
+            Ipp.Printer d = useDirect.isEmpty() ? null : Direct.find1(this, useDirect);
+            final Computers.Found f = d != null ? null : Computers.find(list, prefer);
+            if (d == null && f == null && only == null) {
+                List<Ipp.Printer> any = Direct.find(this, "");
+                if (!any.isEmpty()) d = any.get(0);
+            }
+            final Ipp.Printer found = d;
             runOnUiThread(() -> {
                 if (my != search || isFinishing()) return; // بدأ بحث أحدث
+                if (found != null) {
+                    openDirect(found);
+                    return;
+                }
+                if (f == null && pcs.list.isEmpty()) {
+                    showNotFound();
+                    addComputer();
+                    return;
+                }
                 if (f == null || !pcs.list.contains(f.pc)) {
                     wantedPrinter = null;
                     showNotFound();
@@ -340,15 +361,131 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    // ------------------------------------------------------------ بلا كمبيوتر
+
+    private void openDirect(Ipp.Printer p) {
+        direct = p;
+        wantedPrinter = null;
+        setTitle(p.model);
+        String name = android.text.TextUtils.htmlEncode(p.model), b = "<p><a style='display:block;padding:14px;border-radius:10px;background:#1a56a8;color:#fff;text-decoration:none' href='";
+        message("🟢 " + name, t("متصل بالطابعة مباشرة، بلا كمبيوتر.<br>من أي تطبيق: مشاركة ← Print Canon.", "Connecté directement à l'imprimante, sans ordinateur.<br>Depuis une appli : Partager → Print Canon."),
+                b + OPEN_LINK + "'>" + t("طباعة رابط", "Imprimer un lien") + "</a></p>" + b + OPEN_FILE + "'>" + t("طباعة ملف أو صورة", "Imprimer un fichier ou une image") + "</a></p>"
+                        + "<p><small>" + t("في نافذة الطباعة اختر من الأعلى: ", "Dans la fenêtre d'impression, choisissez en haut : ") + name + t(" (مباشرة)", " (direct)") + "</small></p>");
+        if (pendingText != null) {
+            String s = pendingText;
+            sharedText = s;
+            pendingText = null;
+            openText(s);
+        } else if (!pendingShares.isEmpty()) {
+            List<Uri> l = new ArrayList<>(pendingShares);
+            synchronized (pageShares) { // ينتقل مع المستخدم إن اختار كمبيوترًا
+                pageShares.clear();
+                pageShares.addAll(l);
+            }
+            pendingShares.clear();
+            printUris(l);
+        }
+    }
+
+    /** رابط: يُفتح في متصفح التطبيق. نص بلا رابط: يُطبع كما هو. */
+    private void openText(String s) {
+        if (siteOpen) return;
+        String url = Documents.link(s);
+        Intent i = new Intent(this, SiteActivity.class).putExtra("direct", true);
+        if (url != null) i.putExtra("url", url);
+        else i.putExtra("text", s.length() > 200000 ? s.substring(0, 200000) : s);
+        siteOpen = true;
+        startActivityForResult(i, REQ_SITE);
+    }
+
+    private void askLink() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), 0);
+        final EditText e = input(box, t("الصق الرابط", "Collez le lien"), "");
+        e.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        new AlertDialog.Builder(this)
+                .setTitle(t("طباعة رابط", "Imprimer un lien"))
+                .setView(box)
+                .setPositiveButton(t("فتح", "Ouvrir"), (d, w) -> {
+                    String s = e.getText().toString().trim();
+                    if (Documents.link(s) == null && s.matches("[^\\s/]+\\.[^\\s]+")) s = "https://" + s;
+                    if (Documents.link(s) != null) openText(s);
+                    else Toast.makeText(this, t("رابط غير صالح", "Lien non valide"), Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton(t("إلغاء", "Annuler"), null)
+                .show();
+    }
+
+    private void pickDirect() {
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/pdf", "image/*"}), REQ_DIRECT);
+        } catch (Exception e) {
+            Toast.makeText(this, t("لا يوجد تطبيق لاختيار الملفات", "Aucune appli pour choisir un fichier"), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void printUris(final List<Uri> uris) {
+        new Thread(() -> {
+            List<byte[]> data = new ArrayList<>();
+            for (Uri u : uris) {
+                try (InputStream in = getContentResolver().openInputStream(u)) {
+                    ByteArrayOutputStream o = new ByteArrayOutputStream();
+                    byte[] b = new byte[65536];
+                    int n;
+                    while ((n = in.read(b)) > 0 && o.size() < 60_000_000) o.write(b, 0, n);
+                    data.add(o.toByteArray());
+                } catch (Exception | OutOfMemoryError e) {
+                    data.add(null);
+                }
+            }
+            printData(data, displayName(uris.get(0)));
+        }).start();
+    }
+
+    /** يفتح نافذة الطباعة في أندرويد: فيها المعاينة والنسخ والصفحات. لا يُستدعى من الخيط الرئيسي. */
+    private void printData(List<byte[]> data, final String name) {
+        final List<byte[]> docs = new ArrayList<>();
+        List<byte[]> images = new ArrayList<>();
+        boolean bad = false;
+        for (byte[] d : data) {
+            String type = SiteActivity.type(d);
+            if (".pdf".equals(type)) docs.add(d);
+            else if (type != null && !".docx".equals(type)) images.add(d);
+            else bad = true;
+        }
+        try {
+            if (!images.isEmpty()) docs.add(Documents.fromImages(images));
+        } catch (Exception | OutOfMemoryError e) {
+            bad = true;
+        }
+        final boolean failed = bad;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (failed) new AlertDialog.Builder(this)
+                    .setTitle(t("ملف لا يُطبع بلا كمبيوتر", "Fichier non imprimable sans PC"))
+                    .setMessage(t("الطباعة المباشرة تقبل PDF والصور والروابط والنصوص. ملفات Word تحتاج الكمبيوتر، أو احفظها PDF أولًا.",
+                            "L'impression directe accepte PDF, images, liens et textes. Pour Word, utilisez le PC ou enregistrez d'abord en PDF."))
+                    .setPositiveButton("OK", null).show();
+            for (byte[] d : docs) Documents.print(this, d, name);
+        });
+    }
+
     private void applyWantedPrinter() {
         if (wantedPrinter == null) return;
         web.evaluateJavascript("window.printCanonPrinter&&printCanonPrinter(" + JSONObject.quote(wantedPrinter) + ")", null);
         wantedPrinter = null;
     }
 
+    private void chooseDirect(String uid) {
+        prefs.edit().putString("useDirect", uid).apply();
+        choose(null, null);
+    }
+
     private void choose(Computers.Pc p, String printer) {
         wantedPrinter = printer;
-        if (p == current && pageReady) {
+        if (p != null && p == current && pageReady) {
             applyWantedPrinter();
             return;
         }
@@ -364,7 +501,7 @@ public class MainActivity extends Activity {
 
     /** «طابعاتي»: المفضلة أولًا، ثم طابعات كل كمبيوتر تحت اسمه وحالته الآن. */
     private void showPrinters() {
-        if (pcs.list.isEmpty()) {
+        if (pcs.list.isEmpty() && Direct.saved(this).isEmpty()) {
             addComputer();
             return;
         }
@@ -399,6 +536,13 @@ public class MainActivity extends Activity {
         box.removeAllViews();
         final Runnable refill = () -> fillPrinters(box, dlg, online);
         boolean title = false;
+        List<Direct.Saved> saved = Direct.saved(this);
+        if (!saved.isEmpty()) header(box, t("📱 مباشرة، بلا كمبيوتر", "📱 Direct, sans ordinateur"));
+        for (final Direct.Saved s : saved)
+            row(box, "🖨 " + s.model + (direct != null && direct.uid.equals(s.uid) ? "\n" + status(true) : ""), v -> {
+                dlg.dismiss();
+                chooseDirect(s.uid);
+            });
         for (Computers.Pc p : pcs.list) {
             for (Computers.Printer x : p.printers) {
                 if (!p.favs.contains(x.name)) continue;
@@ -726,7 +870,7 @@ public class MainActivity extends Activity {
         if (item.getItemId() == 1) showPrinters();
         else if (item.getItemId() == 4) scanQr();
         else if (item.getItemId() == 5) showComputers();
-        else if (item.getItemId() == 2 && !pcs.list.isEmpty()) choose(null, null);
+        else if (item.getItemId() == 2) choose(null, null);
         else if (item.getItemId() == 6) showSystemPrint();
         else if (item.getItemId() == 3) checkUpdate(true);
         return true;
@@ -748,10 +892,21 @@ public class MainActivity extends Activity {
         if (req == REQ_SITE) {
             siteOpen = false;
             if (res != RESULT_OK || SiteActivity.file == null) return;
+            if (direct != null) {
+                final byte[] d = SiteActivity.file;
+                final String name = SiteActivity.fileName;
+                SiteActivity.file = null;
+                new Thread(() -> printData(Collections.singletonList(d), name)).start();
+                return;
+            }
             pendingSite = true;
             siteFile = SiteActivity.file;
             siteName = SiteActivity.fileName;
             if (pageReady) deliverToPage();
+            return;
+        }
+        if (req == REQ_DIRECT) {
+            if (res == RESULT_OK && data != null && data.getData() != null) printUris(Collections.singletonList(data.getData()));
             return;
         }
         super.onActivityResult(req, res, data);

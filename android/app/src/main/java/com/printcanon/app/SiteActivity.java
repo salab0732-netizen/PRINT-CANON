@@ -56,6 +56,8 @@ public class SiteActivity extends Activity {
             + ".catch(function(){PrintCanonSite.file('KEY','','')});return 'ok'})()";
 
     private WebView web;
+    private boolean direct = false; // بلا كمبيوتر: زر «طباعة» يفتح نافذة أندرويد مباشرة
+    private Direct.Internet net;
     private String wanted; // رمز مؤقت لملف blob طلبه المستخدم
     private volatile boolean busy = false;
     private final java.util.Set<String> tried = new java.util.HashSet<>();
@@ -71,8 +73,10 @@ public class SiteActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        String url = getIntent().getStringExtra("url");
-        if (!isWeb(url)) {
+        final String url = getIntent().getStringExtra("url");
+        final String plain = getIntent().getStringExtra("text"); // نص مشترك بلا رابط
+        direct = getIntent().getBooleanExtra("direct", false);
+        if (plain == null && !isWeb(url)) {
             finish();
             return;
         }
@@ -101,6 +105,11 @@ public class SiteActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView v, String u) { // الصفحة تعرض ملفًا: معاينة فورية دون أي ضغط
+                if (plain != null) {
+                    if (!busy) printPage();
+                    busy = true;
+                    return;
+                }
                 if (busy || !isWeb(u)) return;
                 v.evaluateJavascript(FIND, r -> {
                     String f = text(r);
@@ -114,6 +123,32 @@ public class SiteActivity extends Activity {
             if (u.startsWith("blob:") || u.startsWith("data:")) readBlob(u, name);
             else fetch(u, name);
         });
+        if (plain != null) {
+            web.loadDataWithBaseURL(null, "<meta name='viewport' content='width=device-width'><body dir='auto' style='font:16px sans-serif;white-space:pre-wrap;overflow-wrap:anywhere'>"
+                    + android.text.TextUtils.htmlEncode(plain), "text/html", "utf-8", null);
+            return;
+        }
+        if (direct) {
+            setTitle(t("جارٍ الاتصال بالإنترنت…", "Connexion à Internet…"));
+            net = new Direct.Internet(this);
+            net.open(ok -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (ok) {
+                    web.loadUrl(url);
+                    Toast.makeText(this, t("اضغط «طباعة» عندما يظهر ما تريد طباعته", "Touchez « Imprimer » quand le document est affiché"), Toast.LENGTH_LONG).show();
+                    return;
+                }
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle(t("لا يوجد إنترنت", "Pas d'Internet"))
+                        .setMessage(t("واي فاي الطابعة بلا إنترنت. شغّل بيانات الهاتف ليفتح الرابط، وأبقِ الواي فاي متصلًا بالطابعة.",
+                                "Le Wi-Fi de l'imprimante n'a pas Internet. Activez les données mobiles pour ouvrir le lien, en restant connecté à l'imprimante."))
+                        .setPositiveButton(t("إعادة المحاولة", "Réessayer"), (d, w) -> recreate())
+                        .setNegativeButton(t("إلغاء", "Annuler"), (d, w) -> finish())
+                        .setOnCancelListener(d -> finish())
+                        .show();
+            });
+            return;
+        }
         web.loadUrl(url);
         Toast.makeText(this, t("افتح الملف ثم اضغط «معاينة»، أو زر «تحميل» في الموقع. لا يُحفظ شيء على الهاتف.",
                 "Ouvrez le document puis « Aperçu », ou le bouton « Télécharger » du site. Rien n'est enregistré."), Toast.LENGTH_LONG).show();
@@ -121,13 +156,17 @@ public class SiteActivity extends Activity {
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
-        menu.add(0, 1, 0, t("معاينة", "Aperçu")).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+        menu.add(0, 1, 0, getIntent().getBooleanExtra("direct", false) ? t("طباعة", "Imprimer") : t("معاينة", "Aperçu")).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
         menu.add(0, 2, 0, t("فتح في متصفح الهاتف", "Ouvrir dans le navigateur"));
         return true;
     }
 
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
+        if (getIntent().getStringExtra("text") != null) {
+            if (item.getItemId() == 1) printPage();
+            return true;
+        }
         if (item.getItemId() == 2) {
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(web.getUrl() == null ? getIntent().getStringExtra("url") : web.getUrl())));
@@ -156,6 +195,7 @@ public class SiteActivity extends Activity {
                 web.evaluateJavascript(FIND, x -> {
                     String u = text(x);
                     if (isWeb(u)) fetch(u, URLUtil.guessFileName(u, null, "application/pdf"));
+                    else if (direct) printPage(); // نافذة أندرويد تعرض المعاينة قبل الطباعة
                     else noFile();
                 });
             }
@@ -303,6 +343,7 @@ public class SiteActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (net != null) net.close();
         if (web != null) {
             web.stopLoading();
             web.setWebViewClient(new WebViewClient());
