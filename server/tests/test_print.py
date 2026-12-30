@@ -195,6 +195,10 @@ G, COPY1 = "Canon G3020 series", "Canon G3020 series (Copie 1)"
     ({G: (True, "USB001"), COPY1: (True, "WSD-1")}, {G: G}),
     ({G: (True, "WSD-1"), COPY1: (True, "USB001")}, {G: COPY1}),  # ثُبّتت بالواي فاي أولًا ثم وُصلت بالكابل
     ({G: (True, "192.168.1.5"), COPY1: (True, "USB001")}, {G: COPY1}),
+    # ما رآه المستخدم: USB ببرنامج ويندوز العام، والنسخة الثانية ببرنامج Canon على عنوان شبكة
+    ({G: (True, "USB002", "Microsoft IPP Class Driver"), COPY1: (True, "IP_192.168.115.1", "Canon G3020 series")},
+     {G: G, COPY1: COPY1}),
+    ({G: (True, "USB002", "Canon G3020 series"), COPY1: (True, "IP_192.168.115.1", "Canon G3020 series")}, {G: G}),
     ({G: (False, ""), COPY1: (False, "")}, {G: G}),
     ({G: (True, "USB001"), COPY1: (True, "USB002")}, {G: G, COPY1: COPY1}),  # طابعتان حقيقيتان
 ])

@@ -205,7 +205,7 @@ def base_name(name):
 
 
 def queue_state(name):
-    """(متصلة الآن، المنفذ) كما يراها ويندوز."""
+    """(متصلة الآن، المنفذ، برنامج التشغيل) كما يراها ويندوز."""
     try:
         handle = win32print.OpenPrinter(name)
         try:
@@ -213,9 +213,9 @@ def queue_state(name):
         finally:
             win32print.ClosePrinter(handle)
     except Exception:  # noqa: BLE001
-        return False, ""
+        return False, "", ""
     off = info["Attributes"] & 0x400 or info["Status"] & (0x80 | 0x1000)  # WORK_OFFLINE، OFFLINE، NOT_AVAILABLE
-    return not off, info["pPortName"] or ""
+    return not off, info["pPortName"] or "", info.get("pDriverName") or ""
 
 
 def printer_queues(names, default=""):
@@ -229,6 +229,10 @@ def printer_queues(names, default=""):
             out[base] = same[0]
             continue
         state = {n: queue_state(n) for n in same}
+        drivers = {state[n][2] for n in same if len(state[n]) > 2 and state[n][2]}
+        if len(drivers) > 1:  # مثل USB ببرنامج Microsoft IPP Class Driver ونسخة الشبكة ببرنامج Canon: طابعتان مختلفتان فعلًا
+            out.update((n, n) for n in same)
+            continue
         live = [n for n in same if state[n][0]]
         usb = {state[n][1]: n for n in reversed(live) if state[n][1].upper().startswith("USB")}
         if len(usb) > 1:  # موصولتان معًا على منفذين: طابعتان حقيقيتان من النوع نفسه
