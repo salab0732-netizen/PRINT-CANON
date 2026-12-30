@@ -193,6 +193,8 @@ G, COPY1 = "Canon G3020 series", "Canon G3020 series (Copie 1)"
     ({G: (True, "USB001"), COPY1: (False, "USB002")}, {G: G}),
     ({G: (False, "USB001"), COPY1: (True, "USB002")}, {G: COPY1}),  # أُعيد وصلها على منفذ آخر
     ({G: (True, "USB001"), COPY1: (True, "WSD-1")}, {G: G}),
+    ({G: (True, "WSD-1"), COPY1: (True, "USB001")}, {G: COPY1}),  # ثُبّتت بالواي فاي أولًا ثم وُصلت بالكابل
+    ({G: (True, "192.168.1.5"), COPY1: (True, "USB001")}, {G: COPY1}),
     ({G: (False, ""), COPY1: (False, "")}, {G: G}),
     ({G: (True, "USB001"), COPY1: (True, "USB002")}, {G: G, COPY1: COPY1}),  # طابعتان حقيقيتان
 ])
@@ -828,3 +830,52 @@ def test_mdns_reply():
     data = struct.pack(">6H", 0, 0x8400, 0, 3, 0, 0) + rr(svc, 12, name)
     data += rr(name, 33, struct.pack(">HHH", 0, 0, 632) + b"\x01p\x05local\0") + rr(name, 16, b"\x0crp=ipp/print")
     assert ipp.parse_mdns(data) == [(632, "ipp/print")]
+
+
+# ------------------------------------------------ الرسم على سياق الطابعة قطعةً قطعة
+def test_bands_cover_the_box_without_gaps():
+    from PIL import Image
+
+    img = Image.new("L", (101, 1000), 0)
+    img.putpixel((0, 0), 200)
+    calls = []
+
+    def blit(hdc, x, y, w, h, sw, sh, header, raw):
+        calls.append((y, h, sw, sh, header, raw))
+        return sh
+
+    srv.draw_image(7, img, (10, 20, 210, 2020), blit, rows=300)
+    assert [c[3] for c in calls] == [300, 300, 300, 100]
+    tops = [c[0] for c in calls]
+    assert tops[0] == 20 and all(a[0] + a[1] == b[0] for a, b in zip(calls, calls[1:]))
+    assert calls[-1][0] + calls[-1][1] == 2020
+    y, h, sw, sh, header, raw = calls[0]
+    assert struct.unpack("<IiiHH", header[:16]) == (40, 101, -300, 1, 24)
+    stride = (101 * 3 + 3) & ~3
+    assert len(raw) == stride * 300 and raw[:4] == bytes((200, 200, 200, 0))  # الرمادي يصير 24 بت
+
+
+class FakeDC:
+    def __init__(self):
+        self.log = []
+
+    def GetDeviceCaps(self, i):
+        return {88: 300, 90: 300, 8: 2400, 10: 3400, 110: 2480, 111: 3508, 112: 40, 113: 54}.get(i, 0)
+
+    def __getattr__(self, name):
+        return lambda *a: self.log.append(name) or 1
+
+
+def test_refused_drawing_cancels_the_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "IS_WINDOWS", False)
+    p = tmp_path / "a.pdf"
+    p.write_bytes(pdf())
+    src = srv.Source(str(p), ".pdf")
+    dc = FakeDC()
+    with pytest.raises(UserError):
+        srv.print_job(src, "X", opts(paper=9), dc_factory=lambda *_: dc, blit=lambda *a: 0)
+    assert "AbortDoc" in dc.log and "EndDoc" not in dc.log
+    dc = FakeDC()
+    n = srv.print_job(src, "X", opts(paper=9), dc_factory=lambda *_: dc, blit=lambda *a: a[6])
+    src.close()
+    assert n == 3 and dc.log.count("StartPage") == 3 and "EndDoc" in dc.log

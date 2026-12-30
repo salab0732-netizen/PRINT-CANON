@@ -234,6 +234,10 @@ def printer_queues(names, default=""):
         if len(usb) > 1:  # موصولتان معًا على منفذين: طابعتان حقيقيتان من النوع نفسه
             out.update((n, n) for n in same if n in usb.values())
             continue
+        cable = [n for n in live if state[n][1].upper().startswith("USB")]
+        if len(cable) == 1:  # الكابل أوثق: ويندوز يرى نسخة الشبكة (WSD/IP) متصلة حتى وواي فاي الطابعة مطفأ
+            out[base] = cable[0]
+            continue
         pool = live or same
         out[base] = next((n for n in (default, base) if n in pool), pool[0])
     return out
@@ -417,13 +421,31 @@ def make_dc(printer, opts):
     handle = win32print.OpenPrinter(printer)
     try:
         dm = win32print.GetPrinter(handle, 2).get("pDevMode")
+        if dm is not None:
+            set_devmode(dm, opts)
+            merge_devmode(handle, printer, dm)
     finally:
         win32print.ClosePrinter(handle)
     if dm is None:
         dc = win32ui.CreateDC()
         dc.CreatePrinterDC(printer)
         return dc
+    return win32ui.CreateDCFromHandle(open_driver(lambda: win32gui.CreateDC("WINSPOOL", printer, dm)))
 
+
+DM_IN_BUFFER, DM_OUT_BUFFER = 8, 2
+
+
+def merge_devmode(handle, printer, dm):
+    """يسلّم التغييرات لبرنامج التشغيل ليدمجها في إعداداته الخاصة، كما تفعل نافذة الطباعة في Word.
+    بعض برامج التشغيل (Canon IJ للطابعات النافثة للحبر) تحفظ الورق والجودة في جزء خاص لا تراه الحقول العامة."""
+    try:
+        win32print.DocumentProperties(0, handle, printer, dm, dm, DM_IN_BUFFER | DM_OUT_BUFFER)
+    except Exception as e:  # noqa: BLE001 — نطبع بالإعدادات كما هي
+        print_log(f"DocumentProperties: {e}")
+
+
+def set_devmode(dm, opts):
     if opts["paper"]:
         dm.PaperSize = opts["paper"]
         dm.Fields |= DM_PAPERSIZE
@@ -438,7 +460,6 @@ def make_dc(printer, opts):
     if opts["tray"]:
         dm.DefaultSource = opts["tray"]
         dm.Fields |= DM_DEFAULTSOURCE
-    return win32ui.CreateDCFromHandle(open_driver(lambda: win32gui.CreateDC("WINSPOOL", printer, dm)))
 
 
 ABORTED = 995  # ERROR_OPERATION_ABORTED: انقطع اتصال برنامج التشغيل بالطابعة
@@ -501,15 +522,98 @@ def prepare(src, printer, opts):
     return opts
 
 
-def print_job(src, printer, opts, title="Print Canon", dc_factory=make_dc, output=None):
-    from PIL import ImageWin
+BAND_ROWS = 256  # أسطر كل قطعة: صورة الصفحة كاملة دفعة واحدة تفوق ذاكرة بعض برامج التشغيل فتخرج الورقة بيضاء أو ناقصة
+SRCCOPY, RC_STRETCHDIB = 0x00CC0020, 0x2000
 
+
+class DrawError(Exception):
+    pass
+
+
+def dib_bands(img, rows=BAND_ROWS):
+    """صورة -> قطع أفقية جاهزة لـ StretchDIBits: (y0، y1، BITMAPINFOHEADER، البكسلات BGR من الأعلى للأسفل).
+    دائمًا 24 بت: الرمادي 8 بت بلوحة ألوان لا تفهمه كل برامج التشغيل، والأبيض والأسود يحدده إعداد اللون."""
+    import struct
+
+    img = img.convert("RGB")
+    w, stride = img.width, (img.width * 3 + 3) & ~3
+    for y0 in range(0, img.height, rows):
+        y1 = min(img.height, y0 + rows)
+        raw = img.crop((0, y0, w, y1)).tobytes("raw", "BGR", stride, 1)
+        header = struct.pack("<IiiHHIIiiII", 40, w, -(y1 - y0), 1, 24, 0, len(raw), 0, 0, 0, 0)
+        yield y0, y1, header, raw
+
+
+def stretch_dib(hdc, x, y, w, h, src_w, src_h, header, raw):
+    import ctypes
+    from ctypes import wintypes
+
+    f = ctypes.windll.gdi32.StretchDIBits
+    f.argtypes = [wintypes.HDC] + [ctypes.c_int] * 8 + [ctypes.c_char_p, ctypes.c_char_p, wintypes.UINT, wintypes.DWORD]
+    f.restype = ctypes.c_int
+    return f(hdc, x, y, w, h, 0, 0, src_w, src_h, raw, header, 0, SRCCOPY)
+
+
+def draw_image(hdc, img, box, blit=stretch_dib, rows=BAND_ROWS):
+    """يرسم الصورة في المستطيل box (بنقاط الطابعة) قطعة بعد قطعة، بلا فراغ بين القطع، ويتحقق من كل قطعة."""
+    x0, y0, x1, y1 = box
+    h = img.height
+    for top, bottom, header, raw in dib_bands(img, rows):
+        d0, d1 = y0 + round((y1 - y0) * top / h), y0 + round((y1 - y0) * bottom / h)
+        if d1 <= d0:
+            continue
+        r = blit(hdc, x0, d0, x1 - x0, d1 - d0, img.width, bottom - top, header, raw)
+        if r in (0, -1):  # 0 أو GDI_ERROR: رفض برنامج التشغيل رسم القطعة
+            raise DrawError(f"StretchDIBits={r} band {top}-{bottom}/{h}")
+
+
+def driver_info(printer, dc):
+    """للسجل: برنامج التشغيل والمنفذ وهل يقبل الصور المكبّرة."""
+    try:
+        handle = win32print.OpenPrinter(printer)
+        try:
+            info = win32print.GetPrinter(handle, 2)
+        finally:
+            win32print.ClosePrinter(handle)
+        drv, port = info.get("pDriverName", ""), info.get("pPortName", "")
+    except Exception:  # noqa: BLE001
+        drv = port = "?"
+    try:
+        caps = dc.GetDeviceCaps(38)  # RASTERCAPS
+        res = f"{dc.GetDeviceCaps(88)}dpi stretchdib={bool(caps & RC_STRETCHDIB)}"
+    except Exception:  # noqa: BLE001
+        res = "?"
+    return f"driver={drv} port={port} {res}"
+
+
+def print_log(text):
+    """سجل الطباعة (آخر 200 سطر) في مجلد الإعدادات: print.log"""
+    path = os.path.join(DATA_DIR, "print.log")
+    lines = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()[-199:]
+    except (OSError, UnicodeDecodeError):
+        pass
+    lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}")
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def print_job(src, printer, opts, title="Print Canon", dc_factory=make_dc, output=None, blit=stretch_dib):
     dc = dc_factory(printer, opts)
     n_pages = 0
     try:
         geo = geometry(dc)
         dx, dy = dc.GetDeviceCaps(88), dc.GetDeviceCaps(90)
         sheets = plan(src.sizes, geo, opts)  # الأخطاء تظهر هنا قبل إرسال أي ورقة
+        if IS_WINDOWS:
+            print_log(f"v{APP_VERSION} {printer!r} {driver_info(printer, dc)} paper={opts['paper']} "
+                      f"color={opts['color']} quality={opts['quality']} sheets={len(sheets)}x{opts['copies']}")
 
         def render(sheet):
             return list(tiles(src, sheet, geo, opts, RENDER_DPI[opts["quality"]]))
@@ -519,7 +623,7 @@ def print_job(src, printer, opts, title="Print Canon", dc_factory=make_dc, outpu
             dc.StartPage()
             for img, (x0, y0, x1, y1) in parts:
                 box = (round(x0 * dx), round(y0 * dy), round(x1 * dx), round(y1 * dy))
-                ImageWin.Dib(img).draw(dc.GetHandleOutput(), box)
+                draw_image(dc.GetHandleOutput(), img, box, blit)
             dc.EndPage()
             n_pages += 1
 
@@ -538,6 +642,12 @@ def print_job(src, printer, opts, title="Print Canon", dc_factory=make_dc, outpu
                     for _ in range(opts["copies"]):
                         emit(parts)
             dc.EndDoc()
+        except DrawError as e:
+            dc.AbortDoc()
+            print_log(f"{printer!r} {e}")
+            raise UserError("رفض برنامج تشغيل الطابعة رسم الصفحة، فأُلغيت المهمة. أرسل ملف print.log من مجلد الإعدادات",
+                            "Le pilote de l'imprimante a refusé de dessiner la page  : tâche annulée. Envoyez le fichier print.log du dossier des réglages",
+                            502) from e
         except Exception:
             dc.AbortDoc()
             raise
